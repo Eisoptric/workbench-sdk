@@ -1,19 +1,69 @@
 //! The computer-use tools on macOS and Windows: real screenshots, real mouse and keyboard input, and the app's element tree
 //! (macOS accessibility, Windows UI Automation). Every action either happens or says why not (a missing permission says
 //! what to turn on); nothing reports success it did not have.
+pub(crate) mod js;
 mod macos;
 mod windows;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
-use workbench_foundation::js;
-use workbench_foundation::time::{iso_time, now_millis};
+
+pub(crate) fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+pub(crate) fn iso_time(millis: i64) -> String {
+    let (earliest, latest) = (
+        Timestamp::MIN.as_millisecond(),
+        Timestamp::MAX.as_millisecond(),
+    );
+    let at = Timestamp::from_millisecond(millis.clamp(earliest, latest))
+        .unwrap_or(Timestamp::UNIX_EPOCH);
+    let time = at.to_zoned(TimeZone::UTC).datetime();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        time.year(),
+        time.month(),
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second(),
+        time.millisecond()
+    )
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn launch_env(command: &mut tokio::process::Command) {
+    const OWN: [&str; 3] = [
+        "WORKBENCH_DESKTOP_ATTACHED",
+        "WORKBENCH_DESKTOP_PID",
+        "WORKBENCH_RUNTIME_TOKEN",
+    ];
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("ELECTRON_") || OWN.contains(&name.as_ref()) {
+            command.env_remove(&key);
+        }
+    }
+}
+
+pub(crate) fn no_window(_command: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    _command.creation_flags(0x0800_0000);
+}
 
 use windows::Helper;
 

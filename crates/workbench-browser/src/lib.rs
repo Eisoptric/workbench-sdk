@@ -8,7 +8,9 @@
 mod cdp;
 mod chrome;
 mod files;
+pub(crate) mod js;
 mod pace;
+pub(crate) mod public_address;
 mod safari;
 
 pub use pace::Pace;
@@ -16,13 +18,68 @@ pub use pace::Pace;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::process::Child;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
-pub(crate) use workbench_foundation::sync::locked;
+
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+pub(crate) fn launch_env(command: &mut tokio::process::Command) {
+    const OWN: [&str; 3] = [
+        "WORKBENCH_DESKTOP_ATTACHED",
+        "WORKBENCH_DESKTOP_PID",
+        "WORKBENCH_RUNTIME_TOKEN",
+    ];
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("ELECTRON_") || OWN.contains(&name.as_ref()) {
+            command.env_remove(&key);
+        }
+    }
+}
+
+pub(crate) fn no_window(_command: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    _command.creation_flags(0x0800_0000);
+}
+
+pub(crate) async fn assert_public_host(url: &url::Url) -> Result<(), String> {
+    const NOT_ALLOWED: &str = "That address is not allowed";
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if public_address::is_private_host(host) {
+        return Err(NOT_ALLOWED.to_owned());
+    }
+    let addresses: Vec<_> = tokio::net::lookup_host((host, 0))
+        .await
+        .map_err(|_| format!("Could not resolve {host}"))?
+        .map(|address| address.ip())
+        .collect();
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| public_address::is_private_host(&address.to_string()))
+    {
+        return Err(NOT_ALLOWED.to_owned());
+    }
+    Ok(())
+}
 
 use chrome::Chrome;
 use safari::Safari;
@@ -353,7 +410,7 @@ pub(crate) async fn settle(milliseconds: u64) {
 
 /// `direction` and how many pixels a scroll goes, as [x, y].
 pub(crate) fn scroll_by(args: &Value) -> (String, f64, f64) {
-    use workbench_foundation::js;
+    use crate::js;
     let given = js::text(args.get("direction"));
     let direction = if ["up", "down", "left", "right"].contains(&given.as_str()) {
         given

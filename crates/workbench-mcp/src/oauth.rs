@@ -5,7 +5,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
-use workbench_telemetry::network::SendNoted;
 
 use crate::{McpClient, McpError, Target, locked, secret_key};
 
@@ -69,10 +68,7 @@ impl McpClient {
 
     async fn get_json(&self, url: &str) -> Option<Value> {
         let response = self
-            .http
-            .get(url)
-            .header("accept", "application/json")
-            .send_noted()
+            .send_http(self.http.get(url).header("accept", "application/json"))
             .await
             .ok()?;
         if !response.status().is_success() {
@@ -203,11 +199,12 @@ impl McpClient {
             "token_endpoint_auth_method": "none",
         });
         let response = self
-            .http
-            .post(register)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send_noted()
+            .send_http(
+                self.http
+                    .post(register)
+                    .header("content-type", "application/json")
+                    .body(body.to_string()),
+            )
             .await
             .map_err(|error| McpError::failed(error.without_url().to_string()))?;
         if !response.status().is_success() {
@@ -323,8 +320,8 @@ impl McpClient {
         if let Some(secret) = secret.filter(|_| secret_in_header) {
             request = request.basic_auth(id, Some(secret));
         }
-        let response = request
-            .send_noted()
+        let response = self
+            .send_http(request)
             .await
             .map_err(|error| McpError::failed(error.without_url().to_string()))?;
         let status = response.status();

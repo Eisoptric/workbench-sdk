@@ -6,19 +6,16 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::cdp::{Cdp, CdpEvent};
+use crate::public_address::parse_public_address;
+use crate::{
+    Mode, Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
+    no_window, plain_number, scroll_by, settle,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
-use workbench_foundation::js;
-use workbench_foundation::public_address::parse_public_address;
-use workbench_sandbox::launch_env;
-use workbench_sandbox::public_host::{SystemLookup, assert_public_host};
-
-use crate::cdp::{Cdp, CdpEvent};
-use crate::{
-    Mode, Page, Recording, Supervised, Viewers, files, locked, plain_number, scroll_by, settle,
-};
 
 /// The cursor drawn into every page: a pointer that glides to a point, and a ripple on click. Hidden from the accessibility tree.
 pub(crate) const CURSOR_SCRIPT: &str = include_str!("cursor.js");
@@ -261,7 +258,7 @@ impl Chrome {
         let port_file = profile.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
         let mut command = tokio::process::Command::new(program);
-        workbench_sandbox::no_window(&mut command);
+        no_window(&mut command);
         command
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.display()));
@@ -411,7 +408,7 @@ impl Chrome {
             format!("https://{raw}")
         };
         let address = parse_public_address(&spelled)?;
-        assert_public_host(&address, &SystemLookup).await?;
+        assert_public_host(&address).await?;
         let url = address.to_string();
         let (cdp, session) = self.ensure(mode).await?;
         let mut loads = locked(&self.state)

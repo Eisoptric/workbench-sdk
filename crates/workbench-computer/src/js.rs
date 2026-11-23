@@ -24,26 +24,9 @@ pub fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
-/// The text with JavaScript's `trimEnd`.
-pub fn trim_end(text: &str) -> &str {
-    text.trim_end_matches(is_space)
-}
-
 /// JavaScript's `length`: UTF-16 code units, which is what the limits on text are counted in.
 pub fn length(text: &str) -> usize {
     text.encode_utf16().count()
-}
-
-/// The start of the text, at most `units` long. A character the limit would cut in half is left out.
-pub fn prefix(text: &str, units: usize) -> &str {
-    let mut used = 0;
-    for (index, character) in text.char_indices() {
-        used += character.len_utf16();
-        if used > units {
-            return &text[..index];
-        }
-    }
-    text
 }
 
 /// The end of the text, at most `units` long. A character the limit would cut in half is left out.
@@ -144,17 +127,5 @@ pub fn number(value: Option<&Value>) -> f64 {
         Some(Value::Bool(flag)) => f64::from(u8::from(*flag)),
         Some(Value::Number(number)) => number.as_f64().unwrap_or(f64::NAN),
         Some(other) => number_of(&string_of(other)),
-    }
-}
-
-/// A whole number from a value the way the tools read one, or `fallback` when it holds none.
-#[allow(clippy::cast_possible_truncation)]
-pub fn integer(value: Option<&Value>, fallback: i64) -> i64 {
-    let number = number(value);
-    // A cast out of range stops at the largest whole number, which every caller then limits.
-    if number.is_finite() {
-        number.trunc() as i64
-    } else {
-        fallback
     }
 }

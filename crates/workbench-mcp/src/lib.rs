@@ -2,16 +2,65 @@
 //! simple local servers, and starts local programs over stdio once the user has allowed them. Sessions are reused per server.
 //! Stopping a call is dropping its future.
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
-use workbench_foundation::sync::locked;
-use workbench_store::FileStore;
-use workbench_telemetry::network::client_builder;
-use workbench_telemetry::{Kind, Span};
+
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Encrypted secret storage used by `McpClient` to persist OAuth clients, PKCE verifiers, and tokens.
+pub trait SecretStore: Send + Sync {
+    fn secret(&self, key: &str) -> Option<String>;
+    fn put_secret<'a>(&'a self, key: &'a str, value: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn delete_secret<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// Optional observability hook for outbound MCP HTTP requests and RPC spans/metrics.
+pub trait McpObserver: Send + Sync {
+    fn client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+    }
+    fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> BoxFuture<'static, reqwest::Result<reqwest::Response>> {
+        Box::pin(async move { request.send().await })
+    }
+    fn observe_rpc<'a>(
+        &'a self,
+        _method: &'a str,
+        _host: &'a str,
+        _tool: Option<&'a str>,
+        _control: &'static [&'static str],
+        on_fail: Box<dyn FnOnce() + Send + 'a>,
+        call: BoxFuture<'a, Result<Value, McpError>>,
+    ) -> BoxFuture<'a, Result<Value, McpError>> {
+        Box::pin(async move {
+            let answer = call.await;
+            if let Err(McpError::Failed(message)) = &answer
+                && !CONTROL.contains(&message.as_str())
+            {
+                on_fail();
+            }
+            answer
+        })
+    }
+}
+
+/// Default no-op observer when no external telemetry system is attached.
+pub struct NoopObserver;
+impl McpObserver for NoopObserver {}
 
 mod local;
 mod oauth;
@@ -64,7 +113,7 @@ impl McpError {
 }
 
 /// MCP answers with these to steer the run, not because something broke, so the session stays open.
-const CONTROL: [&str; 4] = [
+pub const CONTROL: [&str; 4] = [
     "approval_required",
     "policy_denied",
     "approval_rejected",
@@ -121,7 +170,8 @@ pub type OpenBrowser = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// An MCP client for all of a runtime's servers.
 pub struct McpClient {
-    store: Arc<FileStore>,
+    store: Arc<dyn SecretStore>,
+    observer: Arc<dyn McpObserver>,
     redirect_url: String,
     open_browser: OpenBrowser,
     http: reqwest::Client,
@@ -133,22 +183,41 @@ pub struct McpClient {
 impl McpClient {
     /// `redirect_url` is where providers send the browser back after sign-in.
     pub fn new(
-        store: Arc<FileStore>,
+        store: Arc<dyn SecretStore>,
         redirect_url: String,
         open_browser: OpenBrowser,
     ) -> Result<Self, McpError> {
-        let http = client_builder()
+        Self::with_observer(store, redirect_url, open_browser, Arc::new(NoopObserver))
+    }
+
+    /// Creates an `McpClient` with a custom telemetry and HTTP observer.
+    pub fn with_observer(
+        store: Arc<dyn SecretStore>,
+        redirect_url: String,
+        open_browser: OpenBrowser,
+        observer: Arc<dyn McpObserver>,
+    ) -> Result<Self, McpError> {
+        let http = observer
+            .client_builder()
             .no_proxy()
             .build()
             .map_err(|error| McpError::failed(error.without_url().to_string()))?;
         Ok(Self {
             store,
+            observer,
             redirect_url,
             open_browser,
             http,
             sessions: Mutex::default(),
             pending: Mutex::default(),
         })
+    }
+
+    pub(crate) async fn send_http(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.observer.send(request).await
     }
 
     /// The tools a server has, as saved routes.
@@ -295,66 +364,41 @@ impl McpClient {
                 .unwrap_or_default()
                 .to_owned()
         });
-        let name = tool.as_ref().map_or_else(
-            || format!("mcp {method}"),
-            |tool| format!("mcp {method} {tool}"),
-        );
-        let base = json!({ "mcp.method.name": method, "server.address": host_of(&target.url) });
-        let mut attributes = base.clone();
-        attributes["rpc.system"] = json!("jsonrpc");
-        if let Some(tool) = &tool {
-            attributes["gen_ai.tool.name"] = json!(tool);
-        }
-        let span = Span::start(name, Kind::Client, attributes);
-        let started = Instant::now();
-        let answer = span
-            .scope(async {
-                let session = self.session(target).await?;
-                match session.as_ref() {
-                    Session::Http(http) => {
-                        tokio::time::timeout(REQUEST, http.request(self, target, method, params))
-                            .await
-                            .unwrap_or_else(|_| Err(timed_out(method)))
+        let host = host_of(&target.url);
+        let id = target.id.clone();
+        self.observer
+            .observe_rpc(
+                method,
+                &host,
+                tool.as_deref(),
+                &CONTROL,
+                Box::new(move || self.close(&id)),
+                Box::pin(async move {
+                    let session = self.session(target).await?;
+                    match session.as_ref() {
+                        Session::Http(http) => tokio::time::timeout(
+                            REQUEST,
+                            http.request(self, target, method, params),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err(timed_out(method))),
+                        Session::Sse(sse) => {
+                            tokio::time::timeout(REQUEST, sse.request(self, method, params))
+                                .await
+                                .unwrap_or_else(|_| Err(timed_out(method)))
+                        }
+                        Session::Local(local) => {
+                            tokio::time::timeout(REQUEST, local.request(method, params))
+                                .await
+                                .unwrap_or_else(|_| Err(timed_out(method)))
+                        }
+                        Session::Plain => {
+                            remote::send_plain(self, &target.url, method, params, headers).await
+                        }
                     }
-                    Session::Sse(sse) => {
-                        tokio::time::timeout(REQUEST, sse.request(self, method, params))
-                            .await
-                            .unwrap_or_else(|_| Err(timed_out(method)))
-                    }
-                    Session::Local(local) => {
-                        tokio::time::timeout(REQUEST, local.request(method, params))
-                            .await
-                            .unwrap_or_else(|_| Err(timed_out(method)))
-                    }
-                    Session::Plain => {
-                        remote::send_plain(self, &target.url, method, params, headers).await
-                    }
-                }
-            })
-            .await;
-        let outcome = match &answer {
-            Ok(_) => "ok".to_owned(),
-            Err(McpError::Failed(message)) if CONTROL.contains(&message.as_str()) => {
-                message.clone()
-            }
-            Err(McpError::Failed(message)) => {
-                span.fail(message, "error");
-                self.close(&target.id);
-                "error".to_owned()
-            }
-            Err(_) => "sign_in_required".to_owned(),
-        };
-        if outcome != "ok" {
-            span.set("workbench.mcp.outcome", outcome.as_str());
-        }
-        let mut labels = base;
-        labels["workbench.mcp.outcome"] = json!(outcome);
-        workbench_telemetry::record(
-            "workbench.mcp.request.duration",
-            started.elapsed().as_secs_f64(),
-            labels,
-        );
-        answer
+                }),
+            )
+            .await
     }
 }
 

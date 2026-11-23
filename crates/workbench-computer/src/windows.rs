@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::js;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
-use workbench_foundation::js;
 
 use crate::{Canvas, Failure, Region, Tree};
 
@@ -86,13 +86,13 @@ impl Helper {
     async fn command(&self) -> Result<Command, Failure> {
         if let Some(stand_in) = &self.stand_in {
             let mut command = Command::new(stand_in);
-            workbench_sandbox::no_window(&mut command);
+            crate::no_window(&mut command);
             return Ok(command);
         }
         let mut hash = Sha256::new();
         hash.update(SOURCE);
         hash.update(SCRIPT);
-        let name = workbench_foundation::hex(&hash.finalize()[..6]);
+        let name = crate::hex(&hash.finalize()[..6]);
         let folder = self.data_dir.join("desktop-helper");
         let unwritable = |error: std::io::Error| {
             Failure::plain(format!("The Windows desktop helper did not start: {error}"))
@@ -112,7 +112,7 @@ impl Helper {
             .map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
         let mut command =
             Command::new(system.join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
-        workbench_sandbox::no_window(&mut command);
+        crate::no_window(&mut command);
         command
             .args([
                 "-NoProfile",

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use url::Url;
-use workbench_foundation::public_address::is_private_host;
-use workbench_telemetry::network::{SendNoted, client_builder};
+
+use crate::public_address::is_private_host;
 
 const NOT_ALLOWED: &str = "That address is not allowed";
 
@@ -115,7 +115,7 @@ pub async fn request_through<R: Resolve + 'static>(
     headers: &[(&str, &str)],
     resolver: Arc<R>,
 ) -> Result<reqwest::Response, String> {
-    let client = client_builder()
+    let client = reqwest::Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         // Its own connection: a kept one would skip the lookup.
@@ -127,7 +127,7 @@ pub async fn request_through<R: Resolve + 'static>(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    request.send_noted().await.map_err(|error| reason(&error))
+    request.send().await.map_err(|error| reason(&error))
 }
 
 /// What went wrong with a request: the refusal when there was one, deep inside the connection's error.

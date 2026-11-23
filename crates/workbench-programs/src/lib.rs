@@ -9,9 +9,12 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha512};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use workbench_foundation::js;
-use workbench_foundation::sync::locked;
-use workbench_telemetry::network::{SendNoted, client_builder};
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Attempts at a download before returning an error and waiting for the caller to retry.
 const DOWNLOAD_ATTEMPTS: u32 = 5;
@@ -66,7 +69,8 @@ pub async fn ask_program(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure(&mut command);
-    workbench_sandbox::no_window(&mut command);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     match tokio::time::timeout(timeout, command.output()).await {
         Ok(Ok(output)) => Answer {
             code: output.status.code(),
@@ -107,7 +111,7 @@ pub async fn fetch_resumable(
     progress: &Arc<Mutex<Progress>>,
     mut on_retry: impl FnMut(&str),
 ) -> Result<(), String> {
-    let client = client_builder()
+    let client = reqwest::Client::builder()
         .read_timeout(DOWNLOAD_STALL)
         .build()
         .map_err(|error| error.to_string())?;
@@ -149,10 +153,7 @@ async fn fetch_once(
     if have > 0 {
         request = request.header("range", format!("bytes={have}-"));
     }
-    let mut response = request
-        .send_noted()
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut response = request.send().await.map_err(|error| error.to_string())?;
     let status = response.status().as_u16();
     if status == 416 {
         let _ = tokio::fs::remove_file(archive).await;
@@ -240,7 +241,7 @@ pub async fn untar(archive: &Path, destination: &Path) -> Result<(), String> {
     if answer.code == Some(0) {
         return Ok(());
     }
-    let detail = js::trim(&answer.stderr);
+    let detail = answer.stderr.trim();
     Err(format!(
         "tar could not unpack the package: {}",
         if detail.is_empty() {

@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use workbench_appcontainer::{FLAG, Policy, Shared};
-use workbench_foundation::plain_path;
 
+use crate::plain_path;
 use crate::sandbox::real;
 use crate::shell::{Env, Invocation};
 

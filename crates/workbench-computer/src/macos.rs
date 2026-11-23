@@ -3,14 +3,12 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::{js, launch_env, now_millis};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use regex::Regex;
 use serde_json::{Value, json};
 use tokio::process::Command;
-use workbench_foundation::js;
-use workbench_foundation::time::now_millis;
-use workbench_sandbox::launch_env;
 
 use crate::{Canvas, Failure, Region, Tree};
 

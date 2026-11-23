@@ -9,19 +9,17 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::chrome::CURSOR_SCRIPT;
+use crate::public_address::parse_public_address;
+use crate::{
+    Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
+    plain_number, scroll_by, settle,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
-use workbench_foundation::js;
-use workbench_foundation::public_address::parse_public_address;
-use workbench_sandbox::launch_env;
-use workbench_sandbox::public_host::{SystemLookup, assert_public_host};
-use workbench_telemetry::network::{SendNoted, client_builder};
-
-use crate::chrome::CURSOR_SCRIPT;
-use crate::{Page, Recording, Supervised, Viewers, files, locked, plain_number, scroll_by, settle};
 
 const SAFARIDRIVER: &str = "/usr/bin/safaridriver";
 const SNAPSHOT_LIMIT: u64 = 400;
@@ -123,10 +121,7 @@ impl Driver {
         if let Some(body) = body {
             request = request.body(body.to_string());
         }
-        let response = request
-            .send_noted()
-            .await
-            .map_err(|error| error.to_string())?;
+        let response = request.send().await.map_err(|error| error.to_string())?;
         let status = response.status();
         let answer: Value = response.json().await.unwrap_or_else(|_| json!({}));
         let value = answer.get("value").cloned().unwrap_or(Value::Null);
@@ -174,7 +169,10 @@ impl Safari {
             data_dir: data_dir.to_path_buf(),
             viewers,
             endpoint,
-            http: client_builder().no_proxy().build().unwrap_or_default(),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_default(),
             state: Arc::default(),
             queue: Arc::default(),
         }
@@ -248,7 +246,7 @@ impl Safari {
                 json!({ "capabilities": { "alwaysMatch": { "browserName": "safari" } } })
                     .to_string(),
             )
-            .send_noted()
+            .send()
             .await
             .map_err(|error| format!("Safari could not start an automation window: {error}"))?;
         let status = response.status();
@@ -325,7 +323,7 @@ impl Safari {
         let base = format!("http://127.0.0.1:{port}");
         for _ in 0..40 {
             settle(150).await;
-            let up = self.http.get(format!("{base}/status")).send_noted().await;
+            let up = self.http.get(format!("{base}/status")).send().await;
             if up.is_ok_and(|response| response.status().is_success()) {
                 locked(&self.state).driver = Some(driver);
                 return Ok(base);
@@ -490,7 +488,7 @@ impl Safari {
                     format!("https://{raw}")
                 };
                 let address = parse_public_address(&spelled)?;
-                assert_public_host(&address, &SystemLookup).await?;
+                assert_public_host(&address).await?;
                 self.post("/url", json!({ "url": address.to_string() }))
                     .await?;
                 let snapshot = self.snapshot().await?;

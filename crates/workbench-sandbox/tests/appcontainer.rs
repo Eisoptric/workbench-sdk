@@ -18,7 +18,7 @@ fn folder(root: &Path, name: &str) -> String {
     let folder = root.join(name);
     std::fs::create_dir_all(&folder).expect("a folder");
     std::fs::canonicalize(&folder)
-        .map(workbench_foundation::plain_path)
+        .map(workbench_sandbox::plain_path)
         .expect("resolves")
         .to_string_lossy()
         .into_owned()

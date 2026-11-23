@@ -1,4 +1,5 @@
 //! The client against fake servers on a temporary data folder: the older SSE transport and a whole OAuth sign-in.
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,12 +10,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_stream_shim::channel_body;
-use workbench_mcp::{McpClient, McpError, OpenBrowser, Target};
-use workbench_store::key_store::{KeyStoreName, key_store};
-use workbench_store::{FileStore, SecretsFile};
+use workbench_mcp::{BoxFuture, McpClient, McpError, OpenBrowser, SecretStore, Target};
 
 /// Turns a channel into a streaming response body, as a long-lived SSE stream needs.
 mod tokio_stream_shim {
@@ -29,21 +27,30 @@ mod tokio_stream_shim {
     }
 }
 
-async fn store() -> (Arc<FileStore>, TempDir) {
-    let data = tempfile::tempdir().expect("a folder");
-    let root = data.path().to_path_buf();
-    let secrets = SecretsFile::with_preferred(
-        data.path(),
-        Box::new(move || key_store(KeyStoreName::File, &root)),
-    );
-    (
-        Arc::new(
-            FileStore::load_with(data.path(), secrets)
-                .await
-                .expect("a store"),
-        ),
-        data,
-    )
+#[derive(Default)]
+struct MemoryStore {
+    secrets: Mutex<HashMap<String, String>>,
+}
+
+impl SecretStore for MemoryStore {
+    fn secret(&self, key: &str) -> Option<String> {
+        self.secrets.lock().unwrap().get(key).cloned()
+    }
+    fn put_secret<'a>(&'a self, key: &'a str, value: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        self.secrets
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), value.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+    fn delete_secret<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        self.secrets.lock().unwrap().remove(key);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn store() -> (Arc<dyn SecretStore>, ()) {
+    (Arc::new(MemoryStore::default()), ())
 }
 
 async fn listen(app: Router) -> String {

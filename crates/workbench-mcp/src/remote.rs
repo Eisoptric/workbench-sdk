@@ -2,7 +2,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use workbench_telemetry::network::SendNoted;
 
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -159,8 +158,8 @@ impl HttpSession {
         body: &Value,
     ) -> Result<Response, PostFailure> {
         let send = |request: RequestBuilder| async move {
-            request
-                .send_noted()
+            client
+                .send_http(request)
                 .await
                 .map_err(|error| PostFailure::Transport(transport_error(&error)))
         };
@@ -275,8 +274,8 @@ impl SseSession {
             client,
             target,
         );
-        let response = request
-            .send_noted()
+        let response = client
+            .send_http(request)
             .await
             .map_err(|error| transport_error(&error))?;
         if !response.status().is_success() {
@@ -338,8 +337,8 @@ impl SseSession {
         if let Some(value) = &self.authorization {
             request = request.header("authorization", value);
         }
-        let response = request
-            .send_noted()
+        let response = client
+            .send_http(request)
             .await
             .map_err(|error| McpError::Failed(transport_error(&error)))?;
         if response.status().is_success() {
@@ -406,7 +405,7 @@ pub(crate) async fn send_plain(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let response = request.send_noted().await.map_err(|error| {
+    let response = client.send_http(request).await.map_err(|error| {
         McpError::failed(format!(
             "Could not reach the MCP server at {}: {}",
             crate::host_of(url),
