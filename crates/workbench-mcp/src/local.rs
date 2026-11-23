@@ -127,13 +127,15 @@ impl LocalSession {
     }
 
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        let from_rmcp = |error: rmcp::ServiceError| match error {
+            rmcp::ServiceError::McpError(data) if !data.message.is_empty() => {
+                McpError::failed(data.message.into_owned())
+            }
+            other => McpError::failed(other.to_string()),
+        };
         match method {
             "tools/list" => {
-                let result = self
-                    .service
-                    .list_tools(None)
-                    .await
-                    .map_err(|error| McpError::failed(error.to_string()))?;
+                let result = self.service.list_tools(None).await.map_err(from_rmcp)?;
                 serde_json::to_value(result).map_err(|error| McpError::failed(error.to_string()))
             }
             "tools/call" => {
@@ -147,11 +149,7 @@ impl LocalSession {
                 if let Some(arguments) = arguments {
                     call = call.with_arguments(arguments);
                 }
-                let result = self
-                    .service
-                    .call_tool(call)
-                    .await
-                    .map_err(|error| McpError::failed(error.to_string()))?;
+                let result = self.service.call_tool(call).await.map_err(from_rmcp)?;
                 serde_json::to_value(result).map_err(|error| McpError::failed(error.to_string()))
             }
             other => Err(McpError::failed(format!(
