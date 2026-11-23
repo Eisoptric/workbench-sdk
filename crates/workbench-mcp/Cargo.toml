@@ -1,0 +1,31 @@
+[package]
+name = "workbench-mcp"
+description = "An MCP client: Streamable HTTP, older SSE servers, plain JSON-RPC and local programs over stdio, with OAuth sign-in"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23"
+eventsource-stream = "0.2"
+futures-util = { version = "0.3", default-features = false }
+getrandom = { version = "0.4", features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
+rmcp = { version = "3", default-features = false, features = ["client", "transport-child-process"] }
+workbench-foundation = { path = "../workbench-foundation" }
+workbench-store = { path = "../workbench-store" }
+workbench-telemetry = { path = "../workbench-telemetry" }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
