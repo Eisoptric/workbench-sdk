@@ -1,6 +1,6 @@
 # Eisoptric Workbench SDK
 
-Standalone, zero-product-dependency Rust SDK crates for AI agent runtimes: command sandboxing, desktop & browser automation, MCP clients, and verified CLI program installers.
+Standalone, zero-product-dependency Rust SDK crates for AI agent runtimes: command sandboxing, desktop & browser automation, and verified CLI program installers.
 
 Every functional SDK crate in this workspace is **100% independent** of the others — install only the crate you need from crates.io without pulling in any private foundation or telemetry crates.
 
@@ -13,7 +13,6 @@ Every functional SDK crate in this workspace is **100% independent** of the othe
 | `workbench-computer` | *(none)* | Cross-platform desktop screenshot, mouse/keyboard input, and UI accessibility tree automation (macOS Accessibility & Windows UI Automation) |
 | `workbench-browser` | *(none)* | Chrome DevTools Protocol & Safari WebDriver browser automation with live screencast & video recording |
 | `workbench-programs` | *(none)* | Resumable SHA-512-verified archive downloader, system `tar` unpacker, and bounded CLI prober |
-| `workbench-mcp` | *(none)* | MCP client over stdio (`rmcp`), Streamable HTTP, legacy SSE (`eventsource-stream`), plain JSON-RPC, and OAuth 2.1 PKCE (with pluggable `SecretStore` and `McpObserver` traits) |
 
 ## Verification
 
