@@ -96,7 +96,7 @@ public static class WorkbenchDesktop
             case "display": return Display();
             case "capture": return Capture(Int(r, "x"), Int(r, "y"), Int(r, "width"), Int(r, "height"), Int(r, "canvasWidth"), Int(r, "canvasHeight"));
             case "apps": return Apps();
-            case "launch": Process.Start(new ProcessStartInfo(Str(r, "target")) { UseShellExecute = true }); return null;
+            case "launch": Process.Start(new ProcessStartInfo(Str(r, "target")) { UseShellExecute = false }); return null;
             case "activate": Activate(Int(r, "pid")); return null;
             case "frame": return Frame(Int(r, "pid"));
             case "mouse": Mouse(Str(r, "kind"), Int(r, "x"), Int(r, "y"), Int(r, "toX"), Int(r, "toY"), Str(r, "button"), Int(r, "count")); Settle(); return null;
