@@ -309,7 +309,13 @@ fn assert_launchable(
     {
         return Err(refuse(app_path));
     }
-    if is_path(app_name) {
+    // A Windows name may omit `.exe` (for example, "notepad"), but any other
+    // extension names a shell-associated object rather than an executable.
+    if is_path(app_name)
+        || (on_windows
+            && app_name.contains('.')
+            && !app_name.to_lowercase().ends_with(".exe"))
+    {
         return Err(refuse(app_name));
     }
     // On Windows a bundle id is the executable's path that computer_apps reports.
@@ -1191,6 +1197,7 @@ mod tests {
         assert!(assert_launchable("", "C:\\Tools\\App.EXE", "", true).is_ok());
         assert!(assert_launchable("C:\\Tools\\App.exe", "", "", true).is_ok());
         assert!(assert_launchable("", "", "notepad", true).is_ok());
+        assert!(assert_launchable("", "", "notepad.EXE", true).is_ok());
         for (bundle, path, name, on_windows) in [
             ("", "/tmp/run.command", "", false),
             ("", "", "/tmp/run.command", false),
@@ -1199,6 +1206,10 @@ mod tests {
             ("C:\\Tools\\App.exe", "", "", false),
             ("", "C:\\Tools\\run.bat", "", true),
             ("", "", "https://example.com/", true),
+            ("", "", "payload.cmd", true),
+            ("", "", "payload.BAT", true),
+            ("", "", "payload.url", true),
+            ("", "", "payload.lnk", true),
             ("C:\\Tools\\run.ps1", "", "", true),
         ] {
             let refused = assert_launchable(bundle, path, name, on_windows).unwrap_err();
