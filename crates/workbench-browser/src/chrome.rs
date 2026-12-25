@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use crate::cdp::{Cdp, CdpEvent};
 use crate::public_address::parse_public_address;
 use crate::{
-    Mode, Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
-    no_window, plain_number, scroll_by, settle,
+    Mode, Page, RECORDING_MAX_DURATION, Recording, Supervised, Viewers, assert_public_host, files,
+    js, launch_env, locked, no_window, plain_number, scroll_by, settle,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 /// The cursor drawn into every page: a pointer that glides to a point, and a ripple on click. Hidden from the accessibility tree.
 pub(crate) const CURSOR_SCRIPT: &str = include_str!("cursor.js");
@@ -63,10 +64,13 @@ struct State {
     /// Snapshot ids → backend DOM node ids, so clicks name the element the agent saw.
     nodes: HashMap<u64, i64>,
     recording: Option<Recording>,
+    recording_deadline: Option<JoinHandle<()>>,
+    recording_result: Option<Result<Value, String>>,
     screencasting: bool,
 }
 
 /// The agent's Chrome.
+#[derive(Clone)]
 pub(crate) struct Chrome {
     data_dir: PathBuf,
     viewers: Arc<Viewers>,
@@ -153,14 +157,21 @@ impl Chrome {
                 if locked(&self.state).recording.is_some() {
                     return Err("Already recording; call browser_record_stop first.".to_owned());
                 }
-                let recording = Recording::start(&self.data_dir, args.get("name")).await?;
+                let recording =
+                    Recording::start(&self.data_dir, args.get("name"), FRAME_SECONDS).await?;
                 let folder = recording.folder.to_string_lossy().into_owned();
-                locked(&self.state).recording = Some(recording);
+                let started = recording.started;
+                {
+                    let mut state = locked(&self.state);
+                    state.recording_result = None;
+                    state.recording = Some(recording);
+                }
+                self.arm_recording_deadline(started);
                 // The frames come from the screencast the live view shares.
                 self.sync_frames().await;
                 Ok(json!({
                     "recording": folder,
-                    "note": "Frames are saved as JPEGs; browser_record_stop writes frames.txt for ffmpeg (ffmpeg -f concat -i frames.txt -r 10 out.mp4).",
+                    "note": "Quota-bounded JPEG frames and frames.txt are streamed for ffmpeg; browser_record_stop returns the recording summary (ffmpeg -f concat -i frames.txt -r 10 out.mp4).",
                 }))
             }
             "browser_record_stop" => self.record_stop().await,
@@ -174,12 +185,56 @@ impl Chrome {
 
     /// Ends a recording and writes its list.
     async fn record_stop(&self) -> Result<Value, String> {
-        let recording = locked(&self.state).recording.take();
+        let recording = {
+            let mut state = locked(&self.state);
+            let recording = state.recording.take();
+            if recording.is_none() {
+                return state
+                    .recording_result
+                    .take()
+                    .unwrap_or_else(|| Err("Not recording.".to_owned()));
+            }
+            if let Some(deadline) = state.recording_deadline.take() {
+                deadline.abort();
+            }
+            recording
+        };
         let Some(recording) = recording else {
             return Err("Not recording.".to_owned());
         };
         self.sync_frames().await;
-        recording.finish(FRAME_SECONDS).await
+        recording.finish(None)
+    }
+
+    /// Stops this recording at its wall-clock deadline, regardless of browser tool activity.
+    fn arm_recording_deadline(&self, started: Instant) {
+        let chrome = self.clone();
+        let deadline = tokio::spawn(async move {
+            tokio::time::sleep(RECORDING_MAX_DURATION).await;
+            chrome
+                .record_stop_at_limit(started, "duration limit reached")
+                .await;
+        });
+        locked(&self.state).recording_deadline = Some(deadline);
+    }
+
+    async fn record_stop_at_limit(&self, started: Instant, reason: &'static str) {
+        {
+            let mut state = locked(&self.state);
+            if !state
+                .recording
+                .as_ref()
+                .is_some_and(|recording| recording.started == started)
+            {
+                return;
+            }
+            state.recording_deadline.take();
+            let Some(recording) = state.recording.take() else {
+                return;
+            };
+            state.recording_result = Some(recording.finish(Some(reason)));
+        }
+        self.sync_frames().await;
     }
 
     /// Closes the browser, finishing a recording first.
@@ -694,15 +749,37 @@ async fn handle_events(
                     Some(&session),
                 );
                 let data = event.params["data"].as_str().unwrap_or_default();
-                let page = {
+                let (page, stopped) = {
                     let mut state = locked(&state);
+                    let mut stopped = false;
                     if let Some(recording) = &mut state.recording
                         && let Ok(bytes) = STANDARD.decode(data)
+                        && let Some(reason) = recording.add("jpg", &bytes)
                     {
-                        recording.add("jpg", &bytes);
+                        if let Some(deadline) = state.recording_deadline.take() {
+                            deadline.abort();
+                        }
+                        if let Some(recording) = state.recording.take() {
+                            state.recording_result = Some(recording.finish(Some(reason)));
+                            stopped = true;
+                        }
                     }
-                    state.page.clone()
+                    (state.page.clone(), stopped)
                 };
+                if stopped && !viewers.watched() {
+                    let stop_screencast = {
+                        let mut state = locked(&state);
+                        if state.recording.is_none() && state.screencasting {
+                            state.screencasting = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if stop_screencast {
+                        cdp.post("Page.stopScreencast", json!({}), Some(&session));
+                    }
+                }
                 let size = &event.params["metadata"];
                 viewers.emit(json!({
                     "data": data,

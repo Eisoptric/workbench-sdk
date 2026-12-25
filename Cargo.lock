@@ -1780,6 +1780,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
