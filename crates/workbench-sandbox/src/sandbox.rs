@@ -75,7 +75,7 @@ pub const DEFAULT_SANDBOX: SandboxSettings = SandboxSettings {
     network: true,
 };
 
-/// A command to start, inside the sandbox or not.
+/// A command to start inside the sandbox or explicitly without one; unavailable Linux sandboxes are non-runnable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxPlan {
     pub invocation: Invocation,
@@ -104,12 +104,41 @@ pub(crate) fn is_executable(file: &Path) -> bool {
     }
 }
 
-pub(crate) fn bwrap_path(env: &Env) -> Option<PathBuf> {
-    let default = OsStr::new("/usr/bin:/bin");
-    let folders = env.get(OsStr::new("PATH")).map_or(default, |path| path);
-    std::env::split_paths(folders)
-        .map(|folder| folder.join("bwrap"))
-        .find(|candidate| is_executable(candidate))
+/// A bubblewrap installed by the system, independent of the command's environment.
+pub(crate) fn bwrap_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        ["/usr/bin/bwrap", "/bin/bwrap"]
+            .into_iter()
+            .find_map(|candidate| trusted_bwrap(Path::new(candidate)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The canonical executable when only the administrator can replace it or any path leading to it.
+#[cfg(target_os = "linux")]
+fn trusted_bwrap(candidate: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let root_protected = |path: &Path| {
+        path.ancestors().all(|component| {
+            std::fs::symlink_metadata(component).is_ok_and(|metadata| {
+                metadata.uid() == 0
+                    && (metadata.file_type().is_symlink() || (metadata.mode() & 0o022) == 0)
+            })
+        })
+    };
+    if !candidate.is_absolute() || !root_protected(candidate) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    if !is_executable(&canonical) || !root_protected(&canonical) {
+        return None;
+    }
+    Some(canonical)
 }
 
 /// Whether this computer can sandbox commands at all, and with what.
@@ -119,8 +148,10 @@ pub fn sandbox_support(platform: Platform, env: &Env) -> SandboxSupport {
             SandboxSupport::Available("seatbelt")
         }
         Platform::Mac => SandboxSupport::Unavailable("sandbox-exec is missing"),
-        Platform::Linux if bwrap_path(env).is_some() => SandboxSupport::Available("bubblewrap"),
-        Platform::Linux => SandboxSupport::Unavailable("bubblewrap (bwrap) is not installed"),
+        Platform::Linux if bwrap_path().is_some() => SandboxSupport::Available("bubblewrap"),
+        Platform::Linux => SandboxSupport::Unavailable(
+            "bubblewrap (bwrap) is not installed in a trusted system location",
+        ),
         // Tried only on Windows itself; a test that names Windows elsewhere has nothing to try.
         Platform::Windows if cfg!(windows) => match crate::appcontainer::ready(env) {
             Ok(()) => SandboxSupport::Available(crate::appcontainer::MECHANISM),
@@ -324,11 +355,11 @@ pub fn seatbelt_profile_hiding(
     format!("{}\n", lines.join("\n"))
 }
 
-/// Wraps a shell invocation in the sandbox for `settings.mode`. When the platform cannot sandbox, the command runs
-/// unwrapped and the plan says why, so the tool result can tell the model and the user. `hidden` are folders and files
-/// the command may neither read nor write (The app's data, the usual credential folders), unless one is the workspace's
-/// own or a writable folder's parent; `readable` are folders inside a hidden one it may read again (a program the app
-/// downloaded into its data folder, say).
+/// Wraps a shell invocation in the sandbox for `settings.mode`. When Linux cannot provide its trusted sandbox, the plan
+/// contains no runnable invocation; other unavailable platforms return the unwrapped command and say why. `hidden` are
+/// folders and files the command may neither read nor write (The app's data, the usual credential folders), unless one
+/// is the workspace's own or a writable folder's parent; `readable` are folders inside a hidden one it may read again
+/// (a program the app downloaded into its data folder, say).
 #[expect(
     clippy::too_many_arguments,
     reason = "each says what one part of the sandbox allows"
@@ -351,6 +382,16 @@ pub fn wrap_command(
         };
     }
     if let SandboxSupport::Unavailable(reason) = sandbox_support(platform, env) {
+        let invocation = if platform == Platform::Linux {
+            // An empty executable cannot name anything on the host; retain only the reason for the caller to report.
+            Invocation {
+                file: String::new(),
+                args: Vec::new(),
+                verbatim: false,
+            }
+        } else {
+            invocation
+        };
         return SandboxPlan {
             invocation,
             sandboxed: false,
@@ -422,7 +463,7 @@ pub fn wrap_command(
         args.push(invocation.file);
         args.extend(invocation.args);
         Invocation {
-            file: bwrap_path(env)
+            file: bwrap_path()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             args,

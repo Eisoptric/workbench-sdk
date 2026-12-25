@@ -287,8 +287,10 @@ fn check_support(platform: Platform, env: &Env) -> Result<&'static str, String> 
             }
         }
         Platform::Linux => {
-            let Some(program) = bwrap_path(env) else {
-                return Err("bubblewrap (bwrap) is not installed".to_owned());
+            let Some(program) = bwrap_path() else {
+                return Err(
+                    "bubblewrap (bwrap) is not installed in a trusted system location".to_owned(),
+                );
             };
             let tried = quiet(std::process::Command::new(&program).args([
                 "--ro-bind",
@@ -387,7 +389,8 @@ pub fn confine(
             container: None,
         });
     }
-    let program = bwrap_path(env).ok_or("bubblewrap (bwrap) is not installed")?;
+    let program = bwrap_path()
+        .ok_or("bubblewrap (bwrap) is not installed in a trusted system location")?;
     let mut args = bubblewrap_confinement(confinement, working);
     args.push("--".to_owned());
     args.push(invocation.file);
