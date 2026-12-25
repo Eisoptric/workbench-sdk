@@ -11,6 +11,7 @@ mod files;
 pub(crate) mod js;
 mod pace;
 pub(crate) mod public_address;
+mod public_proxy;
 mod safari;
 
 pub use pace::Pace;
