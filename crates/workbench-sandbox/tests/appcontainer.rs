@@ -36,6 +36,10 @@ fn env(root: &Path) -> Env {
             OsString::from("SystemRoot"),
             OsString::from(folder(root, "windows")),
         ),
+        (
+            OsString::from("ProgramFiles"),
+            OsString::from(folder(root, "tools")),
+        ),
     ]
     .into_iter()
     .collect()
@@ -47,7 +51,7 @@ const WRITE: SandboxSettings = SandboxSettings {
 };
 
 #[test]
-fn a_command_writes_its_workspace_and_a_temporary_folder_of_its_own_and_shares_the_caches() {
+fn a_command_opens_personal_folders_only_to_its_own_container() {
     let root = tempfile::tempdir().expect("a folder");
     let env = env(root.path());
     let (work, extra) = (folder(root.path(), "work"), folder(root.path(), "extra"));
@@ -75,9 +79,13 @@ fn a_command_writes_its_workspace_and_a_temporary_folder_of_its_own_and_shares_t
     assert!(policy.read.is_empty());
     assert!(policy.network);
     let shared = &policy.shared[0];
+    assert!(shared.is_machine_wide());
     assert!(shared.read.contains(&folder(root.path(), "tools")));
-    assert!(shared.read.contains(&programs));
-    assert!(shared.write.contains(&folder(root.path(), "home/.cache")));
+    assert!(shared.write.is_empty());
+    let private = &policy.shared[1];
+    assert!(!private.is_machine_wide());
+    assert!(private.read.contains(&programs));
+    assert!(private.write.contains(&folder(root.path(), "home/.cache")));
     // Only what lies inside an opened folder has to be closed; the rest was never opened.
     assert_eq!(policy.deny, vec![token]);
 
@@ -97,14 +105,17 @@ fn a_command_writes_its_workspace_and_a_temporary_folder_of_its_own_and_shares_t
         reading.write,
         vec![reading.temporary.clone().expect("a temporary folder")]
     );
-    assert!(reading.shared[0].write.is_empty());
+    assert!(reading.shared[1].write.is_empty());
+    assert!(reading.shared[1]
+        .read
+        .contains(&folder(root.path(), "home/.cache")));
     assert!(!reading.network);
     // Another policy is another container, so what was opened to write is not open to the one that only reads.
     assert_ne!(reading.name(), policy.name());
 }
 
 #[test]
-fn a_run_shares_what_outlasts_it_with_its_project_and_keeps_the_rest_to_itself() {
+fn a_run_opens_cache_and_lasting_paths_only_to_its_container() {
     let root = tempfile::tempdir().expect("a folder");
     let env = env(root.path());
     let path = |name: &str| PathBuf::from(folder(root.path(), name));
@@ -123,9 +134,11 @@ fn a_run_shares_what_outlasts_it_with_its_project_and_keeps_the_rest_to_itself()
     let text = |path: &Path| path.to_string_lossy().into_owned();
     assert_eq!(policy.write, vec![text(&records)]);
     assert_eq!(policy.read, vec![text(&path("snapshot"))]);
-    assert_eq!(policy.shared[0].write, vec![text(&path("home/.cache"))]);
-    assert_eq!(policy.shared[1].name, "workbenchRuns:c:\\study");
-    assert_eq!(policy.shared[1].read, vec![text(&path("project/.venv"))]);
+    assert!(!policy.shared[1].is_machine_wide());
+    assert_eq!(policy.shared[1].write, vec![text(&path("home/.cache"))]);
+    assert!(!policy.shared[2].is_machine_wide());
+    assert_eq!(policy.shared[2].name, "workbenchRuns:c:\\study");
+    assert_eq!(policy.shared[2].read, vec![text(&path("project/.venv"))]);
     assert_eq!(
         policy.deny,
         vec![
@@ -224,7 +237,7 @@ fn a_failure_the_container_caused_is_explained_and_another_is_not() {
 }
 
 #[test]
-fn the_setup_names_the_programs_folders_the_caches_and_a_folder_given() {
+fn the_setup_keeps_personal_folders_out_of_the_shared_capability() {
     let root = tempfile::tempdir().expect("a folder");
     let env = env(root.path());
     let elsewhere = folder(root.path(), "drive/study");
@@ -232,13 +245,17 @@ fn the_setup_names_the_programs_folders_the_caches_and_a_folder_given() {
         workbench_sandbox::appcontainer::setup_policy(&env, std::slice::from_ref(&elsewhere));
     assert!(policy.write.is_empty() && policy.read.is_empty() && policy.deny.is_empty());
     let shared = &policy.shared[0];
+    assert!(shared.is_machine_wide());
     assert!(shared.read.contains(&folder(root.path(), "tools")));
-    assert!(shared.write.contains(&folder(root.path(), "home/.cache")));
+    assert!(shared.write.is_empty());
+    let private = &policy.shared[1];
+    assert!(!private.is_machine_wide());
+    assert!(private.write.contains(&folder(root.path(), "home/.cache")));
     // The folder given is named by a file inside it, so the folders above are opened and the folder itself is not.
-    assert!(shared.read.iter().any(|path| {
+    assert!(private.read.iter().any(|path| {
         std::path::Path::new(path).parent() == Some(std::path::Path::new(&elsewhere))
     }));
-    assert!(!shared.read.contains(&elsewhere));
+    assert!(!private.read.contains(&elsewhere));
 }
 
 #[test]

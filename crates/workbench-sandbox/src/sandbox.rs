@@ -437,9 +437,10 @@ pub fn wrap_command(
 }
 
 /// What a command's AppContainer is opened to on Windows: the workspace and the extra folders, to write or, read-only,
-/// to read; a temporary folder of its own either way, as under bubblewrap; the caches and the folders on `PATH`, shared
-/// with the app's other sandboxes; and `readable`, which are programs the app downloaded. A hidden path inside any of
-/// these is closed again. Nothing else of the person's is opened, so there is nothing else to hide.
+/// to read; a temporary folder of its own either way, as under bubblewrap; the caches, user tool folders, and
+/// `readable` programs only for its own container; and machine-wide folders on `PATH`, shared with the app's other
+/// sandboxes. A hidden path inside any of these is closed again. Nothing else of the person's is opened, so there is
+/// nothing else to hide.
 pub fn windows_policy(
     settings: SandboxSettings,
     root: &str,
@@ -464,13 +465,14 @@ pub fn windows_policy(
         .chain(windows_caches(&home))
         .map(|folder| plain(&folder))
         .collect();
-    let mut shared = tools(env, &caches, writes, &hidden);
-    shared
+    let mut access = tools(env, &caches, writes, &hidden);
+    access
+        .private
         .read
         .extend(readable.iter().map(|path| plain(Path::new(path))));
     let mut policy = workbench_appcontainer::Policy {
         network: settings.network,
-        shared: vec![shared],
+        shared: vec![access.shared, access.private],
         ..workbench_appcontainer::Policy::default()
     };
     if writes {

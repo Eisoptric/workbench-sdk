@@ -22,9 +22,8 @@ pub struct Confinement {
     pub visible: Vec<PathBuf>,
     /// Whether the program may use the network.
     pub network: bool,
-    /// The visible paths that outlast the program, such as an environment, data or weights. Windows opens them once
-    /// for everything that names the same `group`, where a path opened for each program by itself would gather an
-    /// entry in its access list per program.
+    /// The visible paths that outlast the program, such as an environment, data or weights. Windows opens them to
+    /// each run's container and uses `group` to identify the obsolete shared grant removed from older access lists.
     pub lasting: Vec<PathBuf>,
     /// Who shares the lasting paths: the project whose runs these are.
     pub group: String,
@@ -404,10 +403,10 @@ pub fn confine(
     })
 }
 
-/// What a confined program's AppContainer is opened to on Windows. The writable folders are its own, but for the
-/// caches, which every sandbox the app makes shares; the visible ones are its own to read, but for the lasting ones, which
-/// the group shares; the folders on `PATH` are read as every sandbox reads them. A hidden path inside any of these is
-/// closed again, and so is a protected file inside a writable folder, which the program then cannot read either.
+/// What a confined program's AppContainer is opened to on Windows. Writable, cache, visible, and lasting paths are
+/// opened only to its container; machine-wide folders on `PATH` use the capability every sandbox reads. A hidden path
+/// inside any of these is closed again, and so is a protected file inside a writable folder, which the program then
+/// cannot read either.
 /// Like bubblewrap, this cannot protect a record the app later replaces by renaming a new file over it: the new file
 /// takes the folder's access list.
 pub fn windows_confinement(confinement: &Confinement, env: &Env) -> workbench_appcontainer::Policy {
@@ -437,10 +436,11 @@ pub fn windows_confinement(confinement: &Confinement, env: &Env) -> workbench_ap
         .filter(|path| !lasting.contains(path))
         .collect();
     let hidden = listed(&confinement.hidden);
+    let access = tools(env, &shared_write, true, &hidden);
     let mut policy = workbench_appcontainer::Policy {
         write,
         read,
-        shared: vec![tools(env, &shared_write, true, &hidden)],
+        shared: vec![access.shared, access.private],
         network: confinement.network,
         ..workbench_appcontainer::Policy::default()
     };
