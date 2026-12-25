@@ -15,6 +15,8 @@ pub struct Confinement {
     /// Folders the program may write in (and read).
     pub writable: Vec<PathBuf>,
     /// Files and folders inside a writable folder that the program may only read: its supervisor's own records.
+    /// Confinement is refused when the selected operating-system sandbox cannot keep an entry's name from being
+    /// replaced through its writable parent.
     pub protected: Vec<PathBuf>,
     /// Folders and files the program may not read.
     pub hidden: Vec<PathBuf>,
@@ -175,17 +177,111 @@ fn depth(path: &str) -> usize {
     Path::new(path).components().count()
 }
 
+/// A path with its parent resolved but its last name left intact. Resolving the whole path would follow a symlink and
+/// lose the writable directory entry whose replacement has to be prevented.
+fn resolved_entry(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return PathBuf::from(real(path));
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    PathBuf::from(real(parent)).join(name)
+}
+
+/// Refuses a protected name that the workload can replace through a writable parent. Bubblewrap gives real protected
+/// directories stable read-only mount points, including for entries beneath them. AppContainer has no equivalent:
+/// closing an object's ACL does not take replacement rights away from its writable parent.
+fn reject_replaceable_protected(
+    confinement: &Confinement,
+    mechanism: &str,
+    protected_directories_are_stable: bool,
+) -> Result<(), String> {
+    let writable: Vec<PathBuf> = resolved(&confinement.writable)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let protected: Vec<(PathBuf, PathBuf, bool)> = confinement
+        .protected
+        .iter()
+        .map(|path| {
+            let real_directory = std::fs::symlink_metadata(path)
+                .is_ok_and(|info| info.file_type().is_dir());
+            (
+                resolved_entry(path),
+                PathBuf::from(real(path)),
+                real_directory,
+            )
+        })
+        .collect();
+    let stable_directories: Vec<(&PathBuf, &PathBuf)> = protected
+        .iter()
+        .filter_map(|(entry, target, directory)| (*directory).then_some((entry, target)))
+        .collect();
+    let replaceable = protected.iter().find_map(|(entry, target, directory)| {
+        let inside_writable = writable
+            .iter()
+            .any(|folder| entry.starts_with(folder) || target.starts_with(folder));
+        if !inside_writable {
+            return None;
+        }
+        if protected_directories_are_stable
+            && (*directory
+                || stable_directories
+                    .iter()
+                    .any(|(folder_entry, folder_target)| {
+                        entry != *folder_entry
+                            && entry.starts_with(*folder_entry)
+                            && target.starts_with(*folder_target)
+                    }))
+        {
+            return None;
+        }
+        Some(entry)
+    });
+    if let Some(path) = replaceable {
+        let remedy = if protected_directories_are_stable {
+            "keep it outside writable folders or protect a parent directory"
+        } else {
+            "keep it outside writable folders"
+        };
+        return Err(format!(
+            "{mechanism} cannot protect {} from replacement through its writable parent; {remedy}",
+            path.to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
 /// bubblewrap's arguments for a confinement, up to the `--` before the command. The whole system is read-only and
 /// `/tmp` private. The hidden folders are replaced by empty read-only ones (a hidden file by an empty file), and the
 /// visible and writable ones are bound back over them; a hidden path inside one of those is hidden again.
 ///
-/// Only protected folders are bound read-only. A protected file is not: a mount on a file is detached as soon as the
-/// supervisor replaces the file by renaming a new one over it, which is how the app saves every record, so it would
-/// protect nothing. On Linux the program can therefore overwrite such a file; seatbelt, which goes by path, cannot.
+/// Protected folders are bound read-only. A protected file must be beneath one of them: a mount on a file is detached
+/// as soon as the supervisor replaces the file by renaming a new one over it, so a replaceable protected file makes
+/// the confinement invalid instead of silently remaining writable.
 ///
 /// There is no `--die-with-parent`: a run outlives the app, as an unconfined run does, and is found again after a
 /// restart.
-pub fn bubblewrap_confinement(confinement: &Confinement, working: &Path) -> Vec<String> {
+///
+/// # Panics
+///
+/// Panics when a protected name is replaceable. [`try_bubblewrap_confinement`] reports that configuration error.
+pub fn bubblewrap_confinement(
+    confinement: &Confinement,
+    working: &Path,
+) -> Vec<String> {
+    try_bubblewrap_confinement(confinement, working)
+        .unwrap_or_else(|error| panic!("invalid bubblewrap confinement: {error}"))
+}
+
+/// The checked form of [`bubblewrap_confinement`], used when an invalid confinement should be reported to its caller.
+pub fn try_bubblewrap_confinement(
+    confinement: &Confinement,
+    working: &Path,
+) -> Result<Vec<String>, String> {
+    reject_replaceable_protected(confinement, "bubblewrap", true)?;
     let mut args: Vec<String> = [
         "--ro-bind",
         "/",
@@ -245,7 +341,7 @@ pub fn bubblewrap_confinement(confinement: &Confinement, working: &Path) -> Vec<
         args.push("--unshare-net".to_owned());
     }
     args.extend(["--chdir".to_owned(), real(working)]);
-    args
+    Ok(args)
 }
 
 /// Whether confinement works on this computer, with what, or why not. Checked once, by confining a program that
@@ -360,7 +456,7 @@ pub fn confine(
     if platform == Platform::Windows {
         let launcher =
             crate::appcontainer::launcher().ok_or("this program cannot start a Windows sandbox")?;
-        let policy = windows_confinement(confinement, env);
+        let policy = try_windows_confinement(confinement, env)?;
         return Ok(Confined {
             container: Some(policy.name()),
             invocation: crate::appcontainer::wrapped(launcher, &policy, invocation),
@@ -388,7 +484,7 @@ pub fn confine(
         });
     }
     let program = bwrap_path(env).ok_or("bubblewrap (bwrap) is not installed")?;
-    let mut args = bubblewrap_confinement(confinement, working);
+    let mut args = try_bubblewrap_confinement(confinement, working)?;
     args.push("--".to_owned());
     args.push(invocation.file);
     args.extend(invocation.args);
@@ -405,13 +501,29 @@ pub fn confine(
 }
 
 /// What a confined program's AppContainer is opened to on Windows. The writable folders are its own, but for the
-/// caches, which every sandbox the app makes shares; the visible ones are its own to read, but for the lasting ones, which
-/// the group shares; the folders on `PATH` are read as every sandbox reads them. A hidden path inside any of these is
-/// closed again, and so is a protected file inside a writable folder, which the program then cannot read either.
-/// Like bubblewrap, this cannot protect a record the app later replaces by renaming a new file over it: the new file
-/// takes the folder's access list.
-pub fn windows_confinement(confinement: &Confinement, env: &Env) -> workbench_appcontainer::Policy {
-    use crate::appcontainer::{closed, home, plain, tools, windows_caches, within};
+/// caches, which every sandbox the app makes shares; the visible ones are its own to read, but for the lasting ones,
+/// which the group shares; the folders on `PATH` are read as every sandbox reads them. A hidden path inside any of
+/// these is closed again. Protected entries inside writable folders are refused: closing the current object's access
+/// list cannot stop the workload replacing its name with an object that inherits the writable parent's access list.
+///
+/// # Panics
+///
+/// Panics when a protected name is replaceable. [`try_windows_confinement`] reports that configuration error.
+pub fn windows_confinement(
+    confinement: &Confinement,
+    env: &Env,
+) -> workbench_appcontainer::Policy {
+    try_windows_confinement(confinement, env)
+        .unwrap_or_else(|error| panic!("invalid AppContainer confinement: {error}"))
+}
+
+/// The checked form of [`windows_confinement`], used when an invalid confinement should be reported to its caller.
+pub fn try_windows_confinement(
+    confinement: &Confinement,
+    env: &Env,
+) -> Result<workbench_appcontainer::Policy, String> {
+    reject_replaceable_protected(confinement, "AppContainer", false)?;
+    use crate::appcontainer::{closed, home, plain, tools, windows_caches};
     let listed = |paths: &[PathBuf]| -> Vec<String> {
         let mut unique: Vec<String> = Vec::new();
         for path in paths.iter().map(|path| plain(path)) {
@@ -451,12 +563,6 @@ pub fn windows_confinement(confinement: &Confinement, env: &Env) -> workbench_ap
             read: lasting,
         });
     }
-    let mut deny = closed(&policy, &hidden);
-    for path in listed(&confinement.protected) {
-        if policy.write.iter().any(|folder| within(&path, folder)) && !deny.contains(&path) {
-            deny.push(path);
-        }
-    }
-    policy.deny = deny;
-    policy
+    policy.deny = closed(&policy, &hidden);
+    Ok(policy)
 }

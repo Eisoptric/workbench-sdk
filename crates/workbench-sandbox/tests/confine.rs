@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use workbench_sandbox::confine::{
     Confinement, bubblewrap_confinement, credential_folders, seatbelt_confinement,
+    try_bubblewrap_confinement,
 };
 
 /// A confinement over real temporary folders: a project hidden but for one linked folder, a records folder inside it
@@ -82,7 +83,8 @@ fn seatbelt_leaves_the_network_alone_when_it_is_allowed() {
 
 #[test]
 fn bubblewrap_hides_before_it_binds_and_binds_protected_folders_read_only() {
-    let (_root, confinement) = sample();
+    let (_root, mut confinement) = sample();
+    confinement.protected.remove(0);
     let records = &confinement.writable[0];
     let args = bubblewrap_confinement(&confinement, &confinement.visible[0]);
     let index = |flag: &str, path: &PathBuf| {
@@ -93,11 +95,8 @@ fn bubblewrap_hides_before_it_binds_and_binds_protected_folders_read_only() {
     };
     let project_hidden = index("--tmpfs", &confinement.hidden[0]);
     let records_bound = index("--bind-try", records);
-    let tree_protected = index("--ro-bind-try", &confinement.protected[1]);
+    let tree_protected = index("--ro-bind-try", &confinement.protected[0]);
     assert!(project_hidden < records_bound && records_bound < tree_protected);
-    // A file bound over itself would be detached the first time the app renames a new record over it.
-    let run_file = confinement.protected[0].to_string_lossy().into_owned();
-    assert!(!args.contains(&run_file), "{args:?}");
     let remounted = index("--remount-ro", &confinement.hidden[0]);
     assert!(
         tree_protected < remounted,
@@ -112,6 +111,47 @@ fn bubblewrap_hides_before_it_binds_and_binds_protected_folders_read_only() {
     assert!(
         !args.iter().any(|arg| arg == "--die-with-parent"),
         "a run outlives the app"
+    );
+}
+
+#[test]
+fn bubblewrap_rejects_a_protected_file_inside_a_writable_folder() {
+    let (_root, confinement) = sample();
+    let error = try_bubblewrap_confinement(&confinement, &confinement.visible[0])
+        .expect_err("a per-file mount would be detached when the supervisor replaces the file");
+    assert!(error.contains("run.json"), "{error}");
+    assert!(error.contains("outside writable folders"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn bubblewrap_rejects_an_alias_to_a_file_inside_a_writable_folder() {
+    use std::os::unix::fs::symlink;
+
+    let (root, mut confinement) = sample();
+    let alias = root.path().join("record-link");
+    symlink(&confinement.protected[0], &alias).expect("a symlink");
+    confinement.protected = vec![alias];
+    let error = try_bubblewrap_confinement(&confinement, &confinement.visible[0])
+        .expect_err("resolving the alias must not hide its writable target");
+    assert!(error.contains("record-link"), "{error}");
+    assert!(error.contains("replacement"), "{error}");
+}
+
+#[test]
+fn bubblewrap_allows_a_protected_file_beneath_a_protected_folder() {
+    let (_root, mut confinement) = sample();
+    let protected_folder = confinement.writable[0].join("supervisor");
+    std::fs::create_dir_all(&protected_folder).expect("a folder");
+    let protected_file = protected_folder.join("state.json");
+    std::fs::write(&protected_file, "{}").expect("a file");
+    confinement.protected = vec![protected_file, protected_folder.clone()];
+    let args = bubblewrap_confinement(&confinement, &confinement.visible[0]);
+    let folder = protected_folder.to_string_lossy();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--ro-bind-try", folder.as_ref()]),
+        "{args:?}"
     );
 }
 
