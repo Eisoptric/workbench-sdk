@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(windows))]
 use workbench_appcontainer::Policy;
-use workbench_sandbox::confine::{Confinement, windows_confinement};
+use workbench_sandbox::confine::{Confinement, try_windows_confinement, windows_confinement};
 #[cfg(not(windows))]
 use workbench_sandbox::sandbox::{Platform, SandboxSupport, sandbox_support, wrap_command};
 use workbench_sandbox::sandbox::{SandboxMode, SandboxSettings, windows_hint, windows_policy};
@@ -112,7 +112,7 @@ fn a_run_shares_what_outlasts_it_with_its_project_and_keeps_the_rest_to_itself()
     std::fs::write(records.join("run.json"), "{}").expect("a file");
     let confinement = Confinement {
         writable: vec![records.clone(), path("home/.cache")],
-        protected: vec![records.join("run.json"), path("snapshot")],
+        protected: vec![path("snapshot")],
         hidden: vec![path("project"), path("home/.cache/huggingface/token")],
         visible: vec![path("snapshot"), path("project/.venv")],
         network: false,
@@ -128,12 +128,27 @@ fn a_run_shares_what_outlasts_it_with_its_project_and_keeps_the_rest_to_itself()
     assert_eq!(policy.shared[1].read, vec![text(&path("project/.venv"))]);
     assert_eq!(
         policy.deny,
-        vec![
-            text(&path("home/.cache/huggingface/token")),
-            text(&records.join("run.json"))
-        ]
+        vec![text(&path("home/.cache/huggingface/token"))]
     );
     assert_eq!(policy.temporary, None);
+}
+
+#[test]
+fn a_run_rejects_a_protected_file_inside_a_writable_folder() {
+    let root = tempfile::tempdir().expect("a folder");
+    let env = env(root.path());
+    let records = PathBuf::from(folder(root.path(), "records"));
+    let record = records.join("run.json");
+    std::fs::write(&record, "{}").expect("a file");
+    let confinement = Confinement {
+        writable: vec![records],
+        protected: vec![record],
+        ..Confinement::default()
+    };
+    let error = try_windows_confinement(&confinement, &env)
+        .expect_err("a replacement would inherit the writable parent's access list");
+    assert!(error.contains("run.json"), "{error}");
+    assert!(error.contains("outside writable folders"), "{error}");
 }
 
 // Not on Windows itself, where naming a launcher is not enough: the sandbox is tried before it is used, and the
