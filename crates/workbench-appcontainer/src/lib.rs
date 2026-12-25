@@ -16,16 +16,41 @@ mod windows;
 /// The argument that makes the app's own program the launcher.
 pub const FLAG: &str = "--appcontainer";
 
-/// Folders that several sandboxes reach, by a capability they all hold: opened once, however many sandboxes use them,
-/// where a folder opened to each sandbox by itself would gather an entry per sandbox.
+/// Marks a shared-folder name as an explicit machine-wide capability without changing its derived Windows identity.
+const MACHINE_WIDE: &str = "machine-wide:";
+
+/// Folders that several sandboxes reach. They are opened separately to each container unless [`Shared::machine_wide`]
+/// explicitly opts into a named capability. Another local account can derive a named capability, so that opt-in is
+/// only safe for folders intended for every account on the machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shared {
-    /// The capability's name; sandboxes that give the same name share the folders.
+    /// The sharing name; use [`Shared::machine_wide`] rather than adding the reserved prefix directly.
     pub name: String,
-    /// Folders they read and write, such as the caches tools keep.
+    /// Folders they read and write.
     pub write: Vec<String>,
-    /// Folders they read, such as where the programs on `PATH` are.
+    /// Folders they read, such as programs on `PATH`.
     pub read: Vec<String>,
+}
+
+impl Shared {
+    /// Starts a machine-wide folder group. Its capability is globally derivable, so no account-private path may be
+    /// added to it.
+    pub fn machine_wide(name: &str) -> Self {
+        Self {
+            name: format!("{MACHINE_WIDE}{name}"),
+            ..Self::default()
+        }
+    }
+
+    /// Whether this folder group explicitly uses a globally derivable capability.
+    pub fn is_machine_wide(&self) -> bool {
+        self.name.starts_with(MACHINE_WIDE)
+    }
+
+    /// The actual capability name, without the policy marker that selects its scope.
+    fn capability_name(&self) -> &str {
+        self.name.strip_prefix(MACHINE_WIDE).unwrap_or(&self.name)
+    }
 }
 
 /// What one sandbox may reach. A container is named after all of it, so two sandboxes that differ in anything do not
@@ -188,6 +213,18 @@ mod tests {
         };
         assert_ne!(policy.name(), other.name());
         assert!(policy.name().len() <= 64);
+    }
+
+    #[test]
+    fn shared_capabilities_require_an_explicit_machine_wide_opt_in() {
+        let legacy = Shared {
+            name: "old".to_owned(),
+            ..Shared::default()
+        };
+        assert!(!legacy.is_machine_wide());
+        let machine = Shared::machine_wide("old");
+        assert!(machine.is_machine_wide());
+        assert_eq!(legacy.capability_name(), machine.capability_name());
     }
 
     #[test]

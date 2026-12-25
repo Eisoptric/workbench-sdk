@@ -474,10 +474,11 @@ fn refused(path: &str) -> impl Fn(String) -> String + '_ {
 /// A container's identity and the capabilities it holds.
 type Identities = (PSID, Vec<PSID>);
 
-/// Opens a policy's folders: its own to its container, the shared ones to their capabilities, then closes what it
-/// denies. The folders above each of them are opened as far as knowing they are there. Returns the identities a
-/// program in the container runs with, and the shared folders and folders above that could not be opened, which only
-/// an administrator can do for a folder that is not the person's own.
+/// Opens a policy's folders: its own and account-private shared paths to its container, explicitly machine-wide paths
+/// to their capabilities, removes stale capabilities from private folders, then closes what it denies. The folders
+/// above each of them are opened as far as knowing they are there. Returns the identities a program in the container
+/// runs with, and the shared folders and folders above that could not be opened, which only an administrator can do
+/// for a folder that is not the person's own.
 pub fn prepare(policy: &Policy) -> Result<(Identities, Vec<String>), String> {
     let container = container(&policy.name())?;
     if let Some(temporary) = &policy.temporary {
@@ -491,17 +492,52 @@ pub fn prepare(policy: &Policy) -> Result<(Identities, Vec<String>), String> {
     }
     let mut closed_to_it: Vec<String> = Vec::new();
     let mut capabilities = Vec::new();
+    let mut retired_capabilities = Vec::new();
+    let mut retired_names: Vec<&str> = Vec::new();
     for shared in &policy.shared {
-        let identity = capability(&shared.name)?;
+        let name = shared.capability_name();
+        let identity = capability(name)?;
+        let access = if shared.is_machine_wide() {
+            identity
+        } else {
+            container
+        };
         for (paths, rights) in [(&shared.write, MODIFY), (&shared.read, READ)] {
             for path in paths {
                 // Windows's own folders and most of Program Files are open to every container already.
-                if open(path, identity, rights, false).is_err() {
+                if open(path, access, rights, false).is_err() {
                     closed_to_it.push(path.clone());
                 }
             }
         }
-        capabilities.push(identity);
+        if shared.is_machine_wide() {
+            capabilities.push(identity);
+        } else if !policy
+            .shared
+            .iter()
+            .any(|candidate| candidate.is_machine_wide() && candidate.capability_name() == name)
+            && !retired_names.contains(&name)
+        {
+            retired_capabilities.push(identity);
+            retired_names.push(name);
+        }
+    }
+    // Direct and account-private shared paths belong only to this container. Removing both current and retired
+    // capabilities enforces that invariant and migrates access lists left by an older policy layout.
+    let mut private_identities = capabilities.clone();
+    private_identities.extend(&retired_capabilities);
+    if !private_identities.is_empty() {
+        let private = policy.write.iter().chain(&policy.read).chain(
+            policy
+                .shared
+                .iter()
+                .filter(|shared| !shared.is_machine_wide())
+                .flat_map(|shared| shared.write.iter().chain(&shared.read)),
+        );
+        for path in private {
+            close(path, &private_identities)
+                .map_err(|reason| format!("{path} could not be kept private ({reason})"))?;
+        }
     }
     // The folders above, opened to whatever every one of these sandboxes holds, so the entry is made once.
     let passer = capabilities.first().copied().unwrap_or(container);
@@ -526,7 +562,7 @@ pub fn prepare(policy: &Policy) -> Result<(Identities, Vec<String>), String> {
         }
     }
     let mut every = vec![container];
-    every.extend(&capabilities);
+    every.extend(&private_identities);
     for path in &policy.deny {
         close(path, &every)
             .map_err(|reason| format!("{path} could not be closed to it ({reason})"))?;
