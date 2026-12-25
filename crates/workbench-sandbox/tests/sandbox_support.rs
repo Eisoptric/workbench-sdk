@@ -1,8 +1,11 @@
 //! What the sandbox says it can do on each system, and the folders it leaves writable there.
 use std::ffi::OsString;
 
-use workbench_sandbox::sandbox::{Platform, SandboxSupport, sandbox_support, writable_folders};
-use workbench_sandbox::shell::Env;
+use workbench_sandbox::sandbox::{
+    Platform, SandboxMode, SandboxSettings, SandboxSupport, sandbox_support, wrap_command,
+    writable_folders,
+};
+use workbench_sandbox::shell::{Env, Invocation};
 
 /// An environment of the given variables.
 fn env(entries: &[(&str, &str)]) -> Env {
@@ -41,6 +44,107 @@ fn linux_finds_bubblewrap_on_the_path() {
     assert_eq!(
         sandbox_support(Platform::Linux, &env(&[("PATH", &path)])),
         SandboxSupport::Available("bubblewrap")
+    );
+}
+
+#[cfg(unix)]
+fn linux_sandbox_args(
+    root: &str,
+    extra_writable: &[String],
+    hidden: &[String],
+    mode: SandboxMode,
+) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let program = folder.path().join("bwrap");
+    std::fs::write(&program, "#!/bin/sh\n").expect("a file");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let path = folder.path().to_string_lossy().into_owned();
+    wrap_command(
+        Invocation {
+            file: "program".to_owned(),
+            args: Vec::new(),
+            verbatim: false,
+        },
+        SandboxSettings {
+            mode,
+            network: true,
+        },
+        root,
+        extra_writable,
+        hidden,
+        &[],
+        Platform::Linux,
+        &env(&[("PATH", &path)]),
+    )
+    .invocation
+    .args
+}
+
+#[cfg(unix)]
+fn mount_position(args: &[String], flag: &str, path: &str) -> Option<usize> {
+    args.windows(3)
+        .position(|mount| mount[0] == flag && mount[1] == path && mount[2] == path)
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_read_only_protects_a_workspace_beneath_tmp() {
+    let args = linux_sandbox_args("/tmp/workspace", &[], &[], SandboxMode::ReadOnly);
+    let temporary = mount_position(&args, "--bind-try", "/tmp").expect("temporary writes");
+    let workspace = mount_position(&args, "--ro-bind-try", "/tmp/workspace")
+        .expect("a read-only workspace bind");
+
+    assert!(temporary < workspace, "the narrower read-only bind wins");
+    assert_eq!(mount_position(&args, "--bind-try", "/tmp/workspace"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_read_only_reopens_workspace_descendants_read_only() {
+    let extra = ["/tmp/workspace/cache".to_owned()];
+    let hidden = ["/tmp".to_owned()];
+    let args = linux_sandbox_args(
+        "/tmp/workspace",
+        &extra,
+        &hidden,
+        SandboxMode::ReadOnly,
+    );
+
+    assert_eq!(
+        mount_position(&args, "--bind-try", "/tmp/workspace/cache"),
+        None
+    );
+    assert!(mount_position(&args, "--ro-bind-try", "/tmp/workspace/cache").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_read_only_does_not_treat_a_tmp_prefix_as_temporary() {
+    let args = linux_sandbox_args("/tmp-prefix/workspace", &[], &[], SandboxMode::ReadOnly);
+
+    assert_eq!(
+        mount_position(&args, "--bind-try", "/tmp-prefix/workspace"),
+        None
+    );
+    assert!(mount_position(&args, "--bind-try", "/tmp").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_workspace_write_still_opens_the_workspace() {
+    let args = linux_sandbox_args(
+        "/tmp-prefix/workspace",
+        &[],
+        &[],
+        SandboxMode::WorkspaceWrite,
+    );
+
+    assert!(mount_position(&args, "--bind-try", "/tmp-prefix/workspace").is_some());
+    assert_eq!(
+        mount_position(&args, "--ro-bind-try", "/tmp-prefix/workspace"),
+        None
     );
 }
 

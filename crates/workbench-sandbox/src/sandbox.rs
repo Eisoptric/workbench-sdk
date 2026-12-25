@@ -408,11 +408,22 @@ pub fn wrap_command(
         ]
         .map(str::to_owned)
         .to_vec();
+        let workspace = real(Path::new(root));
         let writes = |folder: &String| {
-            settings.mode == SandboxMode::WorkspaceWrite || folder.starts_with("/tmp")
+            settings.mode == SandboxMode::WorkspaceWrite
+                || (!Path::new(folder).starts_with(Path::new(&workspace))
+                    && Path::new(folder).starts_with("/tmp"))
         };
         for folder in writable.iter().filter(|folder| writes(folder)) {
             args.extend(["--bind-try".to_owned(), folder.clone(), folder.clone()]);
+        }
+        // A writable temporary parent must not make a read-only workspace beneath it writable.
+        if settings.mode == SandboxMode::ReadOnly && Path::new(&workspace).starts_with("/tmp") {
+            args.extend([
+                "--ro-bind-try".to_owned(),
+                workspace.clone(),
+                workspace.clone(),
+            ]);
         }
         hide_in_bubblewrap(&mut args, &writable, &readable, &hidden, &writes);
         if !settings.network {
