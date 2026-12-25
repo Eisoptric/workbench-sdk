@@ -1,8 +1,10 @@
 //! What the sandbox says it can do on each system, and the folders it leaves writable there.
 use std::ffi::OsString;
 
-use workbench_sandbox::sandbox::{Platform, SandboxSupport, sandbox_support, writable_folders};
-use workbench_sandbox::shell::Env;
+use workbench_sandbox::sandbox::{
+    DEFAULT_SANDBOX, Platform, SandboxSupport, sandbox_support, wrap_command, writable_folders,
+};
+use workbench_sandbox::shell::{Env, Invocation};
 
 /// An environment of the given variables.
 fn env(entries: &[(&str, &str)]) -> Env {
@@ -21,16 +23,16 @@ fn windows_has_no_sandbox_in_a_program_that_named_no_launcher() {
 }
 
 #[test]
-fn linux_needs_bubblewrap_on_the_path() {
-    assert_eq!(
-        sandbox_support(Platform::Linux, &env(&[("PATH", "/nonexistent")])),
-        SandboxSupport::Unavailable("bubblewrap (bwrap) is not installed")
-    );
+fn linux_support_does_not_depend_on_command_path() {
+    let without_command_path =
+        sandbox_support(Platform::Linux, &env(&[("PATH", "/nonexistent")]));
+    let with_default_path = sandbox_support(Platform::Linux, &env(&[]));
+    assert_eq!(without_command_path, with_default_path);
 }
 
 #[cfg(unix)]
 #[test]
-fn linux_finds_bubblewrap_on_the_path() {
+fn linux_never_launches_bubblewrap_from_command_path() {
     use std::os::unix::fs::PermissionsExt;
 
     let folder = tempfile::tempdir().expect("a temporary folder");
@@ -40,8 +42,33 @@ fn linux_finds_bubblewrap_on_the_path() {
     let path = folder.path().to_string_lossy().into_owned();
     assert_eq!(
         sandbox_support(Platform::Linux, &env(&[("PATH", &path)])),
-        SandboxSupport::Available("bubblewrap")
+        sandbox_support(Platform::Linux, &env(&[("PATH", "/nonexistent")]))
     );
+    let command = Invocation {
+        file: "/bin/true".to_owned(),
+        args: Vec::new(),
+        verbatim: false,
+    };
+    let plan = wrap_command(
+        command,
+        DEFAULT_SANDBOX,
+        &path,
+        &[],
+        &[],
+        &[],
+        Platform::Linux,
+        &env(&[("PATH", &path)]),
+    );
+    assert_ne!(std::path::Path::new(&plan.invocation.file), program);
+    if plan.sandboxed {
+        assert_eq!(
+            plan.invocation.args.last().map(String::as_str),
+            Some("/bin/true")
+        );
+    } else {
+        assert!(plan.invocation.file.is_empty());
+        assert!(plan.invocation.args.is_empty());
+    }
 }
 
 #[cfg(target_os = "macos")]
