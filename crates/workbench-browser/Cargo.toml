@@ -13,12 +13,16 @@ workspace = true
 [dependencies]
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt", "sync", "time"] }
 # The DevTools protocol's connection, only ever to the browser on this computer, so without TLS.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
 [dev-dependencies]
 axum = "0.8"
