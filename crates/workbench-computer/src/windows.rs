@@ -32,6 +32,39 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const SLOW_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The Windows variables needed to start ordinary desktop programs. The helper is also the parent of every app it
+/// launches, so clearing everything else keeps runtime and ambient credentials out of both processes.
+const WINDOWS_LAUNCH_VARIABLES: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "USERNAME",
+    "USERDOMAIN",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "PSMODULEPATH",
+];
+
 type Answers = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Failure>>>>>;
 
 /// The running helper.
@@ -68,6 +101,20 @@ fn explain(message: &str) -> Failure {
 
 fn table<T>(answers: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     answers.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_windows_launch_variable(name: &str) -> bool {
+    WINDOWS_LAUNCH_VARIABLES
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+fn sanitize_launch_environment(command: &mut Command) {
+    command.env_clear();
+    command.envs(
+        std::env::vars_os()
+            .filter(|(key, _)| is_windows_launch_variable(&key.to_string_lossy())),
+    );
 }
 
 impl Helper {
@@ -129,6 +176,7 @@ impl Helper {
     /// Starts the helper and waits until it says it is ready.
     async fn start(&self) -> Result<Running, Failure> {
         let mut command = self.command().await?;
+        sanitize_launch_environment(&mut command);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -505,4 +553,37 @@ pub(crate) fn parse_chord(chord: &str) -> Result<Value, Failure> {
         last.to_lowercase()
     };
     Ok(json!({ "modifiers": modifiers, "vk": 0, "char": character, "extended": false }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_windows_launch_variable;
+
+    #[test]
+    fn helper_environment_allows_only_windows_runtime_variables() {
+        for allowed in [
+            "Path",
+            "SystemRoot",
+            "TEMP",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ] {
+            assert!(is_windows_launch_variable(allowed), "{allowed}");
+        }
+        for private in [
+            "WORKBENCH_RUNTIME_TOKEN",
+            "WORKBENCH_DESKTOP_ATTACHED",
+            "ELECTRON_RUN_AS_NODE",
+            "AWS_SECRET_ACCESS_KEY",
+            "AZURE_CLIENT_SECRET",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "CI",
+        ] {
+            assert!(!is_windows_launch_variable(private), "{private}");
+        }
+    }
 }
