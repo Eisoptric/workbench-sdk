@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::cdp::{Cdp, CdpEvent};
 use crate::public_address::parse_public_address;
+use crate::public_proxy::PublicProxy;
 use crate::{
     Mode, Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
     no_window, plain_number, scroll_by, settle,
@@ -52,6 +53,7 @@ struct Connection {
     cdp: Arc<Cdp>,
     session: String,
     program: Supervised,
+    proxy: PublicProxy,
     /// Counts the page's loads, so navigating can wait for the next.
     loads: watch::Receiver<u64>,
 }
@@ -202,6 +204,7 @@ impl Chrome {
             )
             .await;
             connection.program.end().await;
+            connection.proxy.end().await;
         }
     }
 
@@ -235,14 +238,19 @@ impl Chrome {
         let profile = self.data_dir.join("browser-profile");
         std::fs::create_dir_all(&profile).map_err(|error| error.to_string())?;
         restrict(&profile);
+        let proxy = PublicProxy::start().await?;
+        let proxy_address = proxy.authority();
         // A start that fails is tried once more: a browser can fail once on a busy computer and start the next time.
         let mut failed = String::new();
         for _ in 0..START_ATTEMPTS {
-            match self.start(&program, &profile, mode).await {
-                Ok((address, supervised)) => return self.connect(&address, supervised).await,
+            match self.start(&program, &profile, mode, &proxy_address).await {
+                Ok((address, supervised)) => {
+                    return self.connect(&address, supervised, proxy).await;
+                }
                 Err(reason) => failed = reason,
             }
         }
+        proxy.end().await;
         Err(failed)
     }
 
@@ -253,6 +261,7 @@ impl Chrome {
         program: &Path,
         profile: &Path,
         mode: Mode,
+        proxy: &str,
     ) -> Result<(String, Supervised), String> {
         // Chrome picks a free port and says which in this file, so no other program's port can be taken for it.
         let port_file = profile.join("DevToolsActivePort");
@@ -261,7 +270,10 @@ impl Chrome {
         no_window(&mut command);
         command
             .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", profile.display()));
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--proxy-server=http://{proxy}"))
+            // Chrome otherwise bypasses proxies for loopback destinations implicitly.
+            .arg("--proxy-bypass-list=<-loopback>");
         // "system": a real window the user watches; otherwise no window, the page streams into the Browser panel.
         if mode != Mode::System {
             command.arg("--headless=new");
@@ -316,6 +328,7 @@ impl Chrome {
         &self,
         address: &str,
         program: Supervised,
+        proxy: PublicProxy,
     ) -> Result<(Arc<Cdp>, String), String> {
         let prepared = async {
             let (cdp, events) = Cdp::connect(address).await?;
@@ -373,6 +386,7 @@ impl Chrome {
             Ok(prepared) => prepared,
             Err(error) => {
                 program.end().await;
+                proxy.end().await;
                 return Err(error);
             }
         };
@@ -391,6 +405,7 @@ impl Chrome {
                 cdp: Arc::clone(&cdp),
                 session: session.clone(),
                 program,
+                proxy,
                 loads,
             });
             state.screencasting = false;

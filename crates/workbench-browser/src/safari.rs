@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::chrome::CURSOR_SCRIPT;
 use crate::public_address::parse_public_address;
+use crate::public_proxy::PublicProxy;
 use crate::{
     Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
     plain_number, scroll_by, settle,
@@ -72,6 +73,7 @@ struct State {
     base: String,
     session: Option<String>,
     driver: Option<Supervised>,
+    proxy: Option<PublicProxy>,
     page: Page,
     recording: Option<Recording>,
     ticker: Option<JoinHandle<()>>,
@@ -237,14 +239,28 @@ impl Safari {
             Some(endpoint) => endpoint.clone(),
             None => self.start_driver().await?,
         };
+        let proxy = PublicProxy::start().await?;
+        let proxy_address = proxy.authority();
         locked(&self.state).base.clone_from(&base);
         let response = self
             .http
             .post(format!("{base}/session"))
             .header("content-type", "application/json")
             .body(
-                json!({ "capabilities": { "alwaysMatch": { "browserName": "safari" } } })
-                    .to_string(),
+                json!({
+                    "capabilities": {
+                        "alwaysMatch": {
+                            "browserName": "safari",
+                            "proxy": {
+                                "proxyType": "manual",
+                                "httpProxy": proxy_address,
+                                "sslProxy": proxy_address,
+                                "noProxy": [],
+                            }
+                        }
+                    }
+                })
+                .to_string(),
             )
             .send()
             .await
@@ -282,7 +298,11 @@ impl Safari {
                 "Safari could not start an automation window: {message}"
             ));
         };
-        locked(&self.state).session = Some(session.to_owned());
+        {
+            let mut state = locked(&self.state);
+            state.session = Some(session.to_owned());
+            state.proxy = Some(proxy);
+        }
         let _ = self
             .post("/window/rect", json!({ "width": 1280, "height": 860 }))
             .await;
@@ -316,6 +336,7 @@ impl Safari {
             let mut state = locked(&state);
             state.driver = None;
             state.session = None;
+            state.proxy = None;
             if let Some(ticker) = state.ticker.take() {
                 ticker.abort();
             }
@@ -341,15 +362,18 @@ impl Safari {
         if locked(&self.state).session.is_some() {
             let _ = self.call(reqwest::Method::DELETE, "", None).await;
         }
-        let driver = {
+        let (driver, proxy) = {
             let mut state = locked(&self.state);
             state.session = None;
             state.page = Page::default();
-            state.driver.take()
+            (state.driver.take(), state.proxy.take())
         };
         self.sync_frames();
         if let Some(driver) = driver {
             driver.end().await;
+        }
+        if let Some(proxy) = proxy {
+            proxy.end().await;
         }
     }
 
