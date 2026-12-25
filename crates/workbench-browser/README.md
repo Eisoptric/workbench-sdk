@@ -2,7 +2,7 @@
 
 Lightweight local browser automation SDK for AI agents:
 
-- **Chrome / Chromium**: Headless or visible profile-isolated Chrome over CDP (`tokio-tungstenite`) with live frame pacing
+- **Chrome / Chromium**: Headless or visible profile-isolated Chrome over CDP (an inherited pipe on Unix) with live frame pacing
 - **Safari (macOS)**: Native automation via `safaridriver`
 - **Safety**: SSRF-checked navigation via `workbench-sandbox::public_host`
 
