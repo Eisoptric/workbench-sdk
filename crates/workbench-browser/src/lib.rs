@@ -11,6 +11,7 @@ mod files;
 pub(crate) mod js;
 mod pace;
 pub(crate) mod public_address;
+mod public_proxy;
 mod safari;
 
 pub use pace::Pace;
@@ -271,6 +272,7 @@ impl Supervised {
     }
 
     /// Whether the program has ended by itself.
+    #[cfg(not(unix))]
     pub fn ended(&self) -> bool {
         self.done.is_finished()
     }

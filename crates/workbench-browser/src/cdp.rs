@@ -8,7 +8,10 @@ use std::time::Duration;
 #[cfg(not(unix))]
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(any(unix, test))]
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::{mpsc, oneshot};
 #[cfg(not(unix))]
 use tokio_tungstenite::tungstenite::Message;
@@ -21,11 +24,14 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const LARGEST_MESSAGE: usize = 512 * 1024 * 1024;
 
 type Waiter = oneshot::Sender<Result<Value, String>>;
+#[cfg(any(unix, test))]
 type PipeReader = Box<dyn AsyncRead + Send + Unpin>;
+#[cfg(any(unix, test))]
 type PipeWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// The private transport Chrome was launched with.
 pub(crate) enum CdpTransport {
+    #[cfg(any(unix, test))]
     Pipe {
         reader: PipeReader,
         writer: PipeWriter,
@@ -34,7 +40,9 @@ pub(crate) enum CdpTransport {
     WebSocket(String),
 }
 
+#[cfg(any(unix, test))]
 impl CdpTransport {
+    /// The two ends of the pipe the browser was started with.
     pub(crate) fn pipe(
         reader: impl AsyncRead + Send + Unpin + 'static,
         writer: impl AsyncWrite + Send + Unpin + 'static,
@@ -68,6 +76,7 @@ impl Cdp {
         let (outgoing, mut to_send) = mpsc::unbounded_channel::<String>();
         let (incoming, mut received_messages) = mpsc::unbounded_channel::<String>();
         match transport {
+            #[cfg(any(unix, test))]
             CdpTransport::Pipe { mut writer, reader } => {
                 tokio::spawn(async move {
                     while let Some(mut message) = to_send.recv().await {
@@ -79,17 +88,7 @@ impl Cdp {
                 });
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(reader);
-                    loop {
-                        let mut message = Vec::new();
-                        let Ok(read) = reader.read_until(0, &mut message).await else {
-                            break;
-                        };
-                        if read == 0
-                            || message.len() > LARGEST_MESSAGE + 1
-                            || message.pop() != Some(0)
-                        {
-                            break;
-                        }
+                    while let Some(message) = read_message(&mut reader, LARGEST_MESSAGE).await {
                         let Ok(message) = String::from_utf8(message) else {
                             continue;
                         };
@@ -207,6 +206,16 @@ impl Cdp {
     }
 }
 
+/// The next message on the pipe without the zero that ends it; none once the pipe closes or a message is larger than
+/// `largest`, of which no more than that is ever held.
+#[cfg(any(unix, test))]
+async fn read_message(reader: &mut (impl AsyncBufRead + Unpin), largest: usize) -> Option<Vec<u8>> {
+    let mut message = Vec::new();
+    let limit = u64::try_from(largest).ok()?.checked_add(1)?;
+    reader.take(limit).read_until(0, &mut message).await.ok()?;
+    (message.pop() == Some(0)).then_some(message)
+}
+
 /// A command as the protocol has it.
 fn command(id: u64, method: &str, params: Value, session: Option<&str>) -> String {
     let mut body = json!({ "id": id, "method": method, "params": params });
@@ -259,5 +268,23 @@ mod tests {
         assert_eq!(event.params, json!({}));
         assert_eq!(event.session.as_deref(), Some("session-1"));
         browser.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_limit_is_refused_and_one_at_it_is_read() {
+        let mut fits: &[u8] = b"1234\0next\0";
+        assert_eq!(
+            read_message(&mut fits, 4).await.as_deref(),
+            Some(&b"1234"[..])
+        );
+        assert_eq!(
+            read_message(&mut fits, 4).await.as_deref(),
+            Some(&b"next"[..])
+        );
+        assert_eq!(read_message(&mut fits, 4).await, None);
+        // The limit holds while reading: the rest of a message that never ends stays unread.
+        let mut endless: &[u8] = &[b'a'; 100];
+        assert_eq!(read_message(&mut endless, 4).await, None);
+        assert_eq!(endless.len(), 95);
     }
 }

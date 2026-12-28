@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::cdp::{Cdp, CdpEvent, CdpTransport};
 use crate::public_address::parse_public_address;
+use crate::public_proxy::PublicProxy;
 use crate::{
     Mode, Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
     no_window, plain_number, scroll_by, settle,
@@ -47,8 +48,14 @@ const CANDIDATES: &[&str] = &[
     "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
 ];
 
-/// Builds Chrome's command with a CDP transport that matches the platform's process boundary.
-fn browser_command(program: &Path, profile: &Path, mode: Mode) -> tokio::process::Command {
+/// Builds Chrome's command with a CDP transport that matches the platform's process boundary, and everything it loads
+/// going through the proxy at `proxy`.
+fn browser_command(
+    program: &Path,
+    profile: &Path,
+    mode: Mode,
+    proxy: &str,
+) -> tokio::process::Command {
     #[cfg(unix)]
     let mut command = {
         let mut command = tokio::process::Command::new("/bin/sh");
@@ -68,7 +75,11 @@ fn browser_command(program: &Path, profile: &Path, mode: Mode) -> tokio::process
     command.arg("--remote-debugging-pipe");
     #[cfg(not(unix))]
     command.arg("--remote-debugging-port=0");
-    command.arg(format!("--user-data-dir={}", profile.display()));
+    command
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--proxy-server=http://{proxy}"))
+        // Chrome otherwise reaches this computer's own addresses without the proxy.
+        .arg("--proxy-bypass-list=<-loopback>");
     // "system": a real window the user watches; otherwise no window, the page streams into the Browser panel.
     if mode != Mode::System {
         command.arg("--headless=new");
@@ -94,6 +105,8 @@ struct Connection {
     cdp: Arc<Cdp>,
     session: String,
     program: Supervised,
+    /// What the browser's connections go through; it ends with the browser.
+    proxy: PublicProxy,
     /// Counts the page's loads, so navigating can wait for the next.
     loads: watch::Receiver<u64>,
 }
@@ -102,6 +115,7 @@ struct Connection {
 struct StartedBrowser {
     transport: CdpTransport,
     program: Supervised,
+    proxy: PublicProxy,
     printed: Arc<Mutex<String>>,
 }
 
@@ -251,6 +265,7 @@ impl Chrome {
             )
             .await;
             connection.program.end().await;
+            connection.proxy.end().await;
         }
     }
 
@@ -312,7 +327,8 @@ impl Chrome {
         let port_file = profile.join("DevToolsActivePort");
         #[cfg(not(unix))]
         let _ = std::fs::remove_file(&port_file);
-        let mut command = browser_command(program, profile, mode);
+        let proxy = PublicProxy::start().await?;
+        let mut command = browser_command(program, profile, mode, &proxy.authority());
         let mut child = command.spawn().map_err(|error| {
             format!(
                 "The browser could not start: {error} ({}). Install Google Chrome, or set WORKBENCH_BROWSER to a Chrome binary.",
@@ -341,6 +357,7 @@ impl Chrome {
         return Ok(StartedBrowser {
             transport,
             program: supervised,
+            proxy,
             printed,
         });
         #[cfg(not(unix))]
@@ -348,6 +365,7 @@ impl Chrome {
             return Ok(StartedBrowser {
                 transport: CdpTransport::WebSocket(address),
                 program: supervised,
+                proxy,
                 printed,
             });
         }
@@ -378,6 +396,7 @@ impl Chrome {
         let StartedBrowser {
             transport,
             program,
+            proxy,
             printed,
         } = started;
         let prepared = async {
@@ -439,6 +458,7 @@ impl Chrome {
             Ok(prepared) => prepared,
             Err(error) => {
                 program.end().await;
+                proxy.end().await;
                 let said = locked(&printed).trim().to_owned();
                 return Err(if said.is_empty() {
                     error
@@ -462,6 +482,7 @@ impl Chrome {
                 cdp: Arc::clone(&cdp),
                 session: session.clone(),
                 program,
+                proxy,
                 loads,
             });
             state.screencasting = false;
@@ -1062,6 +1083,7 @@ mod tests {
             Path::new("/Applications/Browser With Space"),
             Path::new("/tmp/Profile With Space"),
             Mode::Workbench,
+            "127.0.0.1:9",
         );
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(command.as_std().get_program(), OsStr::new("/bin/sh"));
@@ -1078,11 +1100,14 @@ mod tests {
                 .any(|arg| arg.to_string_lossy().starts_with("--remote-debugging-port"))
         );
         assert!(args.contains(&OsStr::new("--headless=new")));
+        assert!(args.contains(&OsStr::new("--proxy-server=http://127.0.0.1:9")));
+        assert!(args.contains(&OsStr::new("--proxy-bypass-list=<-loopback>")));
 
         let system = browser_command(
             Path::new("/Applications/Browser"),
             Path::new("/tmp/Profile"),
             Mode::System,
+            "127.0.0.1:9",
         );
         assert!(
             !system
