@@ -13,6 +13,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
+using Microsoft.Win32;
 
 public static class WorkbenchDesktop
 {
@@ -53,6 +54,25 @@ public static class WorkbenchDesktop
     const uint KEYUP = 0x0002, UNICODE = 0x0004, EXTENDED = 0x0001;
 
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 100 };
+
+    // Started without the shell, so a script, a link or a document never runs. What the shell did for a bare name, finding
+    // an app that is not on PATH by its registered path ("excel", "chrome"), is done here, for programs only.
+    static string Executable(string target)
+    {
+        if (target.IndexOfAny(new[] { '\\', '/', ':' }) >= 0) return target;
+        string name = target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? target : target + ".exe";
+        foreach (RegistryKey root in new[] { Registry.CurrentUser, Registry.LocalMachine })
+        {
+            using (RegistryKey key = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\App Paths\" + name))
+            {
+                string path = key == null ? null : key.GetValue(null) as string;
+                if (path == null) continue;
+                path = path.Trim().Trim('"');
+                if (path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(path)) return path;
+            }
+        }
+        return name;
+    }
 
     public static void Serve()
     {
@@ -96,7 +116,7 @@ public static class WorkbenchDesktop
             case "display": return Display();
             case "capture": return Capture(Int(r, "x"), Int(r, "y"), Int(r, "width"), Int(r, "height"), Int(r, "canvasWidth"), Int(r, "canvasHeight"));
             case "apps": return Apps();
-            case "launch": Process.Start(new ProcessStartInfo(Str(r, "target")) { UseShellExecute = true }); return null;
+            case "launch": Process.Start(new ProcessStartInfo(Executable(Str(r, "target"))) { UseShellExecute = false }); return null;
             case "activate": Activate(Int(r, "pid")); return null;
             case "frame": return Frame(Int(r, "pid"));
             case "mouse": Mouse(Str(r, "kind"), Int(r, "x"), Int(r, "y"), Int(r, "toX"), Int(r, "toY"), Str(r, "button"), Int(r, "count")); Settle(); return null;

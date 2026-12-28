@@ -104,12 +104,41 @@ pub(crate) fn is_executable(file: &Path) -> bool {
     }
 }
 
-pub(crate) fn bwrap_path(env: &Env) -> Option<PathBuf> {
-    let default = OsStr::new("/usr/bin:/bin");
-    let folders = env.get(OsStr::new("PATH")).map_or(default, |path| path);
-    std::env::split_paths(folders)
-        .map(|folder| folder.join("bwrap"))
-        .find(|candidate| is_executable(candidate))
+/// A bubblewrap installed by the system, independent of the command's environment.
+pub(crate) fn bwrap_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        ["/usr/bin/bwrap", "/bin/bwrap"]
+            .into_iter()
+            .find_map(|candidate| trusted_bwrap(Path::new(candidate)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The canonical executable when only the administrator can replace it or any path leading to it.
+#[cfg(target_os = "linux")]
+fn trusted_bwrap(candidate: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let root_protected = |path: &Path| {
+        path.ancestors().all(|component| {
+            std::fs::symlink_metadata(component).is_ok_and(|metadata| {
+                metadata.uid() == 0
+                    && (metadata.file_type().is_symlink() || (metadata.mode() & 0o022) == 0)
+            })
+        })
+    };
+    if !candidate.is_absolute() || !root_protected(candidate) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    if !is_executable(&canonical) || !root_protected(&canonical) {
+        return None;
+    }
+    Some(canonical)
 }
 
 /// Whether this computer can sandbox commands at all, and with what.
@@ -119,8 +148,10 @@ pub fn sandbox_support(platform: Platform, env: &Env) -> SandboxSupport {
             SandboxSupport::Available("seatbelt")
         }
         Platform::Mac => SandboxSupport::Unavailable("sandbox-exec is missing"),
-        Platform::Linux if bwrap_path(env).is_some() => SandboxSupport::Available("bubblewrap"),
-        Platform::Linux => SandboxSupport::Unavailable("bubblewrap (bwrap) is not installed"),
+        Platform::Linux if bwrap_path().is_some() => SandboxSupport::Available("bubblewrap"),
+        Platform::Linux => SandboxSupport::Unavailable(
+            "bubblewrap (bwrap) is not installed in a trusted system location",
+        ),
         // Tried only on Windows itself; a test that names Windows elsewhere has nothing to try.
         Platform::Windows if cfg!(windows) => match crate::appcontainer::ready(env) {
             Ok(()) => SandboxSupport::Available(crate::appcontainer::MECHANISM),
@@ -324,6 +355,50 @@ pub fn seatbelt_profile_hiding(
     format!("{}\n", lines.join("\n"))
 }
 
+/// bubblewrap's arguments up to the `--` before the command: the whole filesystem read-only, the writable folders bound
+/// read-write, no network unless allowed. `root` is the workspace; the other paths are resolved already.
+fn bubblewrap_args(
+    settings: SandboxSettings,
+    root: &str,
+    writable: &[String],
+    readable: &[String],
+    hidden: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--die-with-parent",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let workspace = real(Path::new(root));
+    let writes = |folder: &String| {
+        settings.mode == SandboxMode::WorkspaceWrite
+            || (!Path::new(folder).starts_with(&workspace) && Path::new(folder).starts_with("/tmp"))
+    };
+    for folder in writable.iter().filter(|folder| writes(folder)) {
+        args.extend(["--bind-try".to_owned(), folder.clone(), folder.clone()]);
+    }
+    // A writable temporary parent must not make a read-only workspace beneath it writable.
+    if settings.mode == SandboxMode::ReadOnly && Path::new(&workspace).starts_with("/tmp") {
+        args.extend([
+            "--ro-bind-try".to_owned(),
+            workspace.clone(),
+            workspace.clone(),
+        ]);
+    }
+    hide_in_bubblewrap(&mut args, writable, readable, hidden, &writes);
+    if !settings.network {
+        args.push("--unshare-net".to_owned());
+    }
+    args
+}
+
 /// Wraps a shell invocation in the sandbox for `settings.mode`. When the platform cannot sandbox, the command runs
 /// unwrapped and the plan says why, so the tool result can tell the model and the user. `hidden` are folders and files
 /// the command may neither read nor write (The app's data, the usual credential folders), unless one is the workspace's
@@ -395,34 +470,12 @@ pub fn wrap_command(
             verbatim: false,
         }
     } else {
-        // bubblewrap: the whole filesystem read-only, the writable folders bound read-write, no network unless allowed.
-        let mut args: Vec<String> = [
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--die-with-parent",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let writes = |folder: &String| {
-            settings.mode == SandboxMode::WorkspaceWrite || folder.starts_with("/tmp")
-        };
-        for folder in writable.iter().filter(|folder| writes(folder)) {
-            args.extend(["--bind-try".to_owned(), folder.clone(), folder.clone()]);
-        }
-        hide_in_bubblewrap(&mut args, &writable, &readable, &hidden, &writes);
-        if !settings.network {
-            args.push("--unshare-net".to_owned());
-        }
+        let mut args = bubblewrap_args(settings, root, &writable, &readable, &hidden);
         args.push("--".to_owned());
         args.push(invocation.file);
         args.extend(invocation.args);
         Invocation {
-            file: bwrap_path(env)
+            file: bwrap_path()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             args,
@@ -592,4 +645,62 @@ pub fn sandbox_hint(stderr: &str, settings: SandboxSettings) -> Option<String> {
         return Some("(The sandbox blocks network access for commands. If this command needs the network, call code with sandbox: \"off\"; that asks the user first.)".to_owned());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arguments for a read-only or writing sandbox of `root`.
+    fn args(root: &str, writable: &[&str], hidden: &[&str], mode: SandboxMode) -> Vec<String> {
+        let owned = |paths: &[&str]| -> Vec<String> {
+            paths.iter().map(|path| (*path).to_owned()).collect()
+        };
+        let settings = SandboxSettings {
+            mode,
+            network: true,
+        };
+        bubblewrap_args(settings, root, &owned(writable), &[], &owned(hidden))
+    }
+
+    /// Where `path` is mounted over itself with `flag`.
+    fn mounted(args: &[String], flag: &str, path: &str) -> Option<usize> {
+        args.windows(3)
+            .position(|mount| mount[0] == flag && mount[1] == path && mount[2] == path)
+    }
+
+    // The folders do not exist, so they resolve to themselves on every system.
+    #[test]
+    fn a_read_only_workspace_beneath_tmp_stays_read_only() {
+        let work = "/tmp/no-such-workspace";
+        let args = args(work, &[work, "/tmp"], &[], SandboxMode::ReadOnly);
+        let temporary = mounted(&args, "--bind-try", "/tmp").expect("temporary writes");
+        let workspace = mounted(&args, "--ro-bind-try", work).expect("a read-only workspace");
+        assert!(temporary < workspace, "the narrower read-only bind wins");
+        assert_eq!(mounted(&args, "--bind-try", work), None);
+    }
+
+    #[test]
+    fn a_folder_inside_a_read_only_workspace_is_reopened_for_reading_only() {
+        let cache = "/tmp/no-such-workspace/cache";
+        let args = args(
+            "/tmp/no-such-workspace",
+            &["/tmp/no-such-workspace", cache, "/tmp"],
+            &["/tmp"],
+            SandboxMode::ReadOnly,
+        );
+        assert_eq!(mounted(&args, "--bind-try", cache), None);
+        assert!(mounted(&args, "--ro-bind-try", cache).is_some());
+    }
+
+    #[test]
+    fn a_name_that_only_begins_like_tmp_is_not_temporary() {
+        let work = "/tmp-no-such/workspace";
+        let reading = args(work, &[work, "/tmp"], &[], SandboxMode::ReadOnly);
+        assert_eq!(mounted(&reading, "--bind-try", work), None);
+        assert!(mounted(&reading, "--bind-try", "/tmp").is_some());
+        let writing = args(work, &[work, "/tmp"], &[], SandboxMode::WorkspaceWrite);
+        assert!(mounted(&writing, "--bind-try", work).is_some());
+        assert_eq!(mounted(&writing, "--ro-bind-try", work), None);
+    }
 }

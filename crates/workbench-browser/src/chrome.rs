@@ -6,16 +6,18 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::cdp::{Cdp, CdpEvent};
+use crate::cdp::{Cdp, CdpEvent, CdpTransport};
 use crate::public_address::parse_public_address;
+use crate::public_proxy::PublicProxy;
 use crate::{
-    Mode, Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
-    no_window, plain_number, scroll_by, settle,
+    Mode, Page, RECORDING_MAX_DURATION, Recording, Supervised, Viewers, assert_public_host, files,
+    js, launch_env, locked, no_window, plain_number, scroll_by, settle,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 /// The cursor drawn into every page: a pointer that glides to a point, and a ripple on click. Hidden from the accessibility tree.
 pub(crate) const CURSOR_SCRIPT: &str = include_str!("cursor.js");
@@ -47,13 +49,75 @@ const CANDIDATES: &[&str] = &[
     "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
 ];
 
+/// Builds Chrome's command with a CDP transport that matches the platform's process boundary, and everything it loads
+/// going through the proxy at `proxy`.
+fn browser_command(
+    program: &Path,
+    profile: &Path,
+    mode: Mode,
+    proxy: &str,
+) -> tokio::process::Command {
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        // Chrome reserves descriptors 3 and 4 for --remote-debugging-pipe. Preserve only those inherited ends, then
+        // restore ordinary stdin/stdout to /dev/null so browser output cannot be confused with protocol messages.
+        command
+            .arg("-c")
+            .arg("exec 3<&0 4>&1 0</dev/null 1>/dev/null; exec \"$@\"")
+            .arg("workbench-browser")
+            .arg(program);
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = tokio::process::Command::new(program);
+    no_window(&mut command);
+    #[cfg(unix)]
+    command.arg("--remote-debugging-pipe");
+    #[cfg(not(unix))]
+    command.arg("--remote-debugging-port=0");
+    command
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--proxy-server=http://{proxy}"))
+        // Chrome otherwise reaches this computer's own addresses without the proxy.
+        .arg("--proxy-bypass-list=<-loopback>");
+    // "system": a real window the user watches; otherwise no window, the page streams into the Browser panel.
+    if mode != Mode::System {
+        command.arg("--headless=new");
+    }
+    command.args([
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--window-size=1280,860",
+        "about:blank",
+    ]);
+    #[cfg(unix)]
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    #[cfg(not(unix))]
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    command.stderr(Stdio::piped()).kill_on_drop(true);
+    launch_env(&mut command);
+    command
+}
+
 /// The browser that runs now.
 struct Connection {
     cdp: Arc<Cdp>,
     session: String,
     program: Supervised,
+    /// What the browser's connections go through; it ends with the browser.
+    proxy: PublicProxy,
     /// Counts the page's loads, so navigating can wait for the next.
     loads: watch::Receiver<u64>,
+}
+
+/// A browser process and the private control channel inherited from its launch.
+struct StartedBrowser {
+    transport: CdpTransport,
+    program: Supervised,
+    proxy: PublicProxy,
+    printed: Arc<Mutex<String>>,
 }
 
 #[derive(Default)]
@@ -63,10 +127,13 @@ struct State {
     /// Snapshot ids → backend DOM node ids, so clicks name the element the agent saw.
     nodes: HashMap<u64, i64>,
     recording: Option<Recording>,
+    recording_deadline: Option<JoinHandle<()>>,
+    recording_result: Option<Result<Value, String>>,
     screencasting: bool,
 }
 
 /// The agent's Chrome.
+#[derive(Clone)]
 pub(crate) struct Chrome {
     data_dir: PathBuf,
     viewers: Arc<Viewers>,
@@ -153,14 +220,21 @@ impl Chrome {
                 if locked(&self.state).recording.is_some() {
                     return Err("Already recording; call browser_record_stop first.".to_owned());
                 }
-                let recording = Recording::start(&self.data_dir, args.get("name")).await?;
+                let recording =
+                    Recording::start(&self.data_dir, args.get("name"), FRAME_SECONDS).await?;
                 let folder = recording.folder.to_string_lossy().into_owned();
-                locked(&self.state).recording = Some(recording);
+                let started = recording.started;
+                {
+                    let mut state = locked(&self.state);
+                    state.recording_result = None;
+                    state.recording = Some(recording);
+                }
+                self.arm_recording_deadline(started);
                 // The frames come from the screencast the live view shares.
                 self.sync_frames().await;
                 Ok(json!({
                     "recording": folder,
-                    "note": "Frames are saved as JPEGs; browser_record_stop writes frames.txt for ffmpeg (ffmpeg -f concat -i frames.txt -r 10 out.mp4).",
+                    "note": "Quota-bounded JPEG frames and frames.txt are streamed for ffmpeg; browser_record_stop returns the recording summary (ffmpeg -f concat -i frames.txt -r 10 out.mp4).",
                 }))
             }
             "browser_record_stop" => self.record_stop().await,
@@ -174,12 +248,56 @@ impl Chrome {
 
     /// Ends a recording and writes its list.
     async fn record_stop(&self) -> Result<Value, String> {
-        let recording = locked(&self.state).recording.take();
+        let recording = {
+            let mut state = locked(&self.state);
+            let recording = state.recording.take();
+            if recording.is_none() {
+                return state
+                    .recording_result
+                    .take()
+                    .unwrap_or_else(|| Err("Not recording.".to_owned()));
+            }
+            if let Some(deadline) = state.recording_deadline.take() {
+                deadline.abort();
+            }
+            recording
+        };
         let Some(recording) = recording else {
             return Err("Not recording.".to_owned());
         };
         self.sync_frames().await;
-        recording.finish(FRAME_SECONDS).await
+        recording.finish(None)
+    }
+
+    /// Stops this recording at its wall-clock deadline, regardless of browser tool activity.
+    fn arm_recording_deadline(&self, started: Instant) {
+        let chrome = self.clone();
+        let deadline = tokio::spawn(async move {
+            tokio::time::sleep(RECORDING_MAX_DURATION).await;
+            chrome
+                .record_stop_at_limit(started, "duration limit reached")
+                .await;
+        });
+        locked(&self.state).recording_deadline = Some(deadline);
+    }
+
+    async fn record_stop_at_limit(&self, started: Instant, reason: &'static str) {
+        {
+            let mut state = locked(&self.state);
+            if !state
+                .recording
+                .as_ref()
+                .is_some_and(|recording| recording.started == started)
+            {
+                return;
+            }
+            state.recording_deadline.take();
+            let Some(recording) = state.recording.take() else {
+                return;
+            };
+            state.recording_result = Some(recording.finish(Some(reason)));
+        }
+        self.sync_frames().await;
     }
 
     /// Closes the browser, finishing a recording first.
@@ -202,6 +320,7 @@ impl Chrome {
             )
             .await;
             connection.program.end().await;
+            connection.proxy.end().await;
         }
     }
 
@@ -239,52 +358,49 @@ impl Chrome {
         let mut failed = String::new();
         for _ in 0..START_ATTEMPTS {
             match self.start(&program, &profile, mode).await {
-                Ok((address, supervised)) => return self.connect(&address, supervised).await,
+                Ok(started) => match self.connect(started).await {
+                    Ok(connection) => return Ok(connection),
+                    Err(reason) => failed = reason,
+                },
                 Err(reason) => failed = reason,
             }
         }
         Err(failed)
     }
 
-    /// Starts the browser once: the address to connect to and the running program, or why it did not start, with
-    /// the last of what it printed.
+    /// Starts the browser once: its private CDP transport and running program, or why it did not start, with the last
+    /// of what it printed.
     async fn start(
         &self,
         program: &Path,
         profile: &Path,
         mode: Mode,
-    ) -> Result<(String, Supervised), String> {
-        // Chrome picks a free port and says which in this file, so no other program's port can be taken for it.
+    ) -> Result<StartedBrowser, String> {
+        // Windows AppContainers cannot reach a host loopback listener. Unix uses inherited descriptors instead, so a
+        // same-user sandboxed command with host networking never gets a socket it can discover and connect to.
+        #[cfg(not(unix))]
         let port_file = profile.join("DevToolsActivePort");
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(&port_file);
-        let mut command = tokio::process::Command::new(program);
-        no_window(&mut command);
-        command
-            .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", profile.display()));
-        // "system": a real window the user watches; otherwise no window, the page streams into the Browser panel.
-        if mode != Mode::System {
-            command.arg("--headless=new");
-        }
-        command
-            .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--window-size=1280,860",
-                "about:blank",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        launch_env(&mut command);
+        let proxy = PublicProxy::start().await?;
+        let mut command = browser_command(program, profile, mode, &proxy.authority());
         let mut child = command.spawn().map_err(|error| {
             format!(
                 "The browser could not start: {error} ({}). Install Google Chrome, or set WORKBENCH_BROWSER to a Chrome binary.",
                 program.display()
             )
         })?;
+        #[cfg(unix)]
+        let transport = CdpTransport::pipe(
+            child
+                .stdout
+                .take()
+                .ok_or("The browser did not open its CDP output pipe")?,
+            child
+                .stdin
+                .take()
+                .ok_or("The browser did not open its CDP input pipe")?,
+        );
         let printed = keep_last_printed(child.stderr.take());
         let state = Arc::clone(&self.state);
         let supervised = Supervised::watch(child, move || {
@@ -292,18 +408,37 @@ impl Chrome {
             state.connection = None;
             state.screencasting = false;
         });
+        #[cfg(unix)]
+        return Ok(StartedBrowser {
+            transport,
+            program: supervised,
+            proxy,
+            printed,
+        });
+        #[cfg(not(unix))]
         if let Some(address) = wait_for_address(&port_file, &supervised).await {
-            return Ok((address, supervised));
+            return Ok(StartedBrowser {
+                transport: CdpTransport::WebSocket(address),
+                program: supervised,
+                proxy,
+                printed,
+            });
         }
+        #[cfg(not(unix))]
         let ended = supervised.ended();
+        #[cfg(not(unix))]
         supervised.end().await;
+        #[cfg(not(unix))]
         let name = program.file_name().unwrap_or_default().to_string_lossy();
+        #[cfg(not(unix))]
         let how = if ended {
             "it ended"
         } else {
             "it did not answer in time"
         };
+        #[cfg(not(unix))]
         let said = locked(&printed).trim().to_owned();
+        #[cfg(not(unix))]
         Err(if said.is_empty() {
             format!("The browser did not start ({name}): {how}")
         } else {
@@ -312,15 +447,20 @@ impl Chrome {
     }
 
     /// Connects to the started browser and prepares its page.
-    async fn connect(
-        &self,
-        address: &str,
-        program: Supervised,
-    ) -> Result<(Arc<Cdp>, String), String> {
+    async fn connect(&self, started: StartedBrowser) -> Result<(Arc<Cdp>, String), String> {
+        let StartedBrowser {
+            transport,
+            program,
+            proxy,
+            printed,
+        } = started;
         let prepared = async {
-            let (cdp, events) = Cdp::connect(address).await?;
+            let (cdp, events) = Cdp::connect(transport).await?;
             let cdp = Arc::new(cdp);
-            let targets = cdp.send("Target.getTargets", json!({}), None).await?;
+            let targets =
+                tokio::time::timeout(START_WAIT, cdp.send("Target.getTargets", json!({}), None))
+                    .await
+                    .map_err(|_| "The browser did not answer in time".to_owned())??;
             let page = targets["targetInfos"]
                 .as_array()
                 .and_then(|targets| targets.iter().find(|target| target["type"] == "page"))
@@ -373,7 +513,13 @@ impl Chrome {
             Ok(prepared) => prepared,
             Err(error) => {
                 program.end().await;
-                return Err(error);
+                proxy.end().await;
+                let said = locked(&printed).trim().to_owned();
+                return Err(if said.is_empty() {
+                    error
+                } else {
+                    format!("{error}. The browser said: {said}")
+                });
             }
         };
         let (load_counter, loads) = watch::channel(0);
@@ -391,6 +537,7 @@ impl Chrome {
                 cdp: Arc::clone(&cdp),
                 session: session.clone(),
                 program,
+                proxy,
                 loads,
             });
             state.screencasting = false;
@@ -621,6 +768,7 @@ impl Chrome {
 }
 
 /// The address to connect to, once the browser has written it; none if the browser ends or takes too long.
+#[cfg(not(unix))]
 async fn wait_for_address(port_file: &Path, browser: &Supervised) -> Option<String> {
     let started = Instant::now();
     while started.elapsed() < START_WAIT && !browser.ended() {
@@ -694,15 +842,37 @@ async fn handle_events(
                     Some(&session),
                 );
                 let data = event.params["data"].as_str().unwrap_or_default();
-                let page = {
+                let (page, stopped) = {
                     let mut state = locked(&state);
+                    let mut stopped = false;
                     if let Some(recording) = &mut state.recording
                         && let Ok(bytes) = STANDARD.decode(data)
+                        && let Some(reason) = recording.add("jpg", &bytes)
                     {
-                        recording.add("jpg", &bytes);
+                        if let Some(deadline) = state.recording_deadline.take() {
+                            deadline.abort();
+                        }
+                        if let Some(recording) = state.recording.take() {
+                            state.recording_result = Some(recording.finish(Some(reason)));
+                            stopped = true;
+                        }
                     }
-                    state.page.clone()
+                    (state.page.clone(), stopped)
                 };
+                if stopped && !viewers.watched() {
+                    let stop_screencast = {
+                        let mut state = locked(&state);
+                        if state.recording.is_none() && state.screencasting {
+                            state.screencasting = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if stop_screencast {
+                        cdp.post("Page.stopScreencast", json!({}), Some(&session));
+                    }
+                }
                 let size = &event.params["metadata"];
                 viewers.emit(json!({
                     "data": data,
@@ -980,6 +1150,49 @@ fn snapshot_text(nodes: &[Value]) -> (String, HashMap<u64, i64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn chrome_uses_an_inherited_pipe_without_a_debugging_socket() {
+        use std::ffi::OsStr;
+
+        let command = browser_command(
+            Path::new("/Applications/Browser With Space"),
+            Path::new("/tmp/Profile With Space"),
+            Mode::Workbench,
+            "127.0.0.1:9",
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(command.as_std().get_program(), OsStr::new("/bin/sh"));
+        assert_eq!(
+            args[1],
+            OsStr::new("exec 3<&0 4>&1 0</dev/null 1>/dev/null; exec \"$@\"")
+        );
+        assert_eq!(args[3], OsStr::new("/Applications/Browser With Space"));
+        assert!(args.contains(&OsStr::new("--remote-debugging-pipe")));
+        assert!(args.contains(&OsStr::new("--user-data-dir=/tmp/Profile With Space")));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("--remote-debugging-port"))
+        );
+        assert!(args.contains(&OsStr::new("--headless=new")));
+        assert!(args.contains(&OsStr::new("--proxy-server=http://127.0.0.1:9")));
+        assert!(args.contains(&OsStr::new("--proxy-bypass-list=<-loopback>")));
+
+        let system = browser_command(
+            Path::new("/Applications/Browser"),
+            Path::new("/tmp/Profile"),
+            Mode::System,
+            "127.0.0.1:9",
+        );
+        assert!(
+            !system
+                .as_std()
+                .get_args()
+                .any(|arg| arg == OsStr::new("--headless=new"))
+        );
+    }
 
     #[test]
     fn a_page_nested_very_deep_is_read_without_running_out_of_stack() {

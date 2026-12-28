@@ -59,17 +59,13 @@ async fn a_recording_in_progress_is_finished_when_the_browser_closes() {
     let (endpoint, _) = fake_driver().await;
     let browser = Browser::new(folder.path(), Some(endpoint));
     browser.set_mode(Mode::Safari).await;
-    browser
+    let started = browser
         .run("browser_record_start", &json!({ "name": "left-open" }))
         .await
         .unwrap();
+    let recording = std::path::Path::new(started["recording"].as_str().unwrap());
     browser.close().await;
-    assert!(
-        folder
-            .path()
-            .join("workspace/recordings/left-open/frames.txt")
-            .exists()
-    );
+    assert!(recording.join("frames.txt").exists());
     let error = browser
         .run("browser_record_stop", &json!({}))
         .await

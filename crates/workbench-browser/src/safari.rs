@@ -7,13 +7,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::chrome::CURSOR_SCRIPT;
 use crate::public_address::parse_public_address;
 use crate::{
-    Page, Recording, Supervised, Viewers, assert_public_host, files, js, launch_env, locked,
-    plain_number, scroll_by, settle,
+    Page, RECORDING_MAX_DURATION, Recording, Supervised, Viewers, assert_public_host, files, js,
+    launch_env, locked, plain_number, scroll_by, settle,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -74,10 +74,13 @@ struct State {
     driver: Option<Supervised>,
     page: Page,
     recording: Option<Recording>,
+    recording_deadline: Option<JoinHandle<()>>,
+    recording_result: Option<Result<Value, String>>,
     ticker: Option<JoinHandle<()>>,
 }
 
 /// The agent's Safari window.
+#[derive(Clone)]
 pub(crate) struct Safari {
     data_dir: PathBuf,
     viewers: Arc<Viewers>,
@@ -148,17 +151,50 @@ impl Driver {
         let Some(data) = shot.as_str() else {
             return;
         };
-        let page = {
+        let (page, stopped) = {
             let mut state = locked(&self.state);
+            let mut stopped = false;
             if let Some(recording) = &mut state.recording
                 && let Ok(bytes) = STANDARD.decode(data)
+                && let Some(reason) = recording.add("png", &bytes)
             {
-                recording.add("png", &bytes);
+                if let Some(deadline) = state.recording_deadline.take() {
+                    deadline.abort();
+                }
+                if let Some(recording) = state.recording.take() {
+                    state.recording_result = Some(recording.finish(Some(reason)));
+                    stopped = true;
+                }
             }
-            state.page.clone()
+            (state.page.clone(), stopped)
         };
+        if stopped {
+            self.sync_frames();
+        }
         if self.viewers.watched() {
             self.viewers.emit(json!({ "data": data, "format": "png", "width": 1280, "height": 800, "url": page.url, "title": page.title }));
+        }
+    }
+
+    /// Takes screenshots while a viewer or bounded recording needs them.
+    fn sync_frames(&self) {
+        let mut state = locked(&self.state);
+        let wanted =
+            state.session.is_some() && (self.viewers.watched() || state.recording.is_some());
+        if wanted && state.ticker.is_none() {
+            let driver = self.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                state.ticker = Some(runtime.spawn(async move {
+                    let mut ticks = tokio::time::interval(Duration::from_millis(FRAME_MS));
+                    ticks.tick().await;
+                    loop {
+                        ticks.tick().await;
+                        driver.frame().await;
+                    }
+                }));
+            }
+        } else if !wanted && let Some(ticker) = state.ticker.take() {
+            ticker.abort();
         }
     }
 }
@@ -208,24 +244,7 @@ impl Safari {
 
     /// Takes a screenshot every so often while someone watches or a recording runs.
     pub fn sync_frames(&self) {
-        let mut state = locked(&self.state);
-        let wanted =
-            state.session.is_some() && (self.viewers.watched() || state.recording.is_some());
-        if wanted && state.ticker.is_none() {
-            let driver = self.driver();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                state.ticker = Some(runtime.spawn(async move {
-                    let mut ticks = tokio::time::interval(Duration::from_millis(FRAME_MS));
-                    ticks.tick().await;
-                    loop {
-                        ticks.tick().await;
-                        driver.frame().await;
-                    }
-                }));
-            }
-        } else if !wanted && let Some(ticker) = state.ticker.take() {
-            ticker.abort();
-        }
+        self.driver().sync_frames();
     }
 
     /// Starts safaridriver and opens the automation window, if they are not yet.
@@ -336,7 +355,7 @@ impl Safari {
     /// Ends the session and safaridriver, finishing a recording first.
     pub async fn close(&self) {
         if locked(&self.state).recording.is_some() {
-            let _ = self.record_stop().await;
+            let _ = self.record_stop();
         }
         if locked(&self.state).session.is_some() {
             let _ = self.call(reqwest::Method::DELETE, "", None).await;
@@ -462,13 +481,55 @@ impl Safari {
         Ok(())
     }
 
-    async fn record_stop(&self) -> Result<Value, String> {
-        let recording = locked(&self.state).recording.take();
+    fn record_stop(&self) -> Result<Value, String> {
+        let recording = {
+            let mut state = locked(&self.state);
+            let recording = state.recording.take();
+            if recording.is_none() {
+                return state
+                    .recording_result
+                    .take()
+                    .unwrap_or_else(|| Err("Not recording.".to_owned()));
+            }
+            if let Some(deadline) = state.recording_deadline.take() {
+                deadline.abort();
+            }
+            recording
+        };
         let Some(recording) = recording else {
             return Err("Not recording.".to_owned());
         };
         self.sync_frames();
-        recording.finish(FRAME_SECONDS).await
+        recording.finish(None)
+    }
+
+    /// Stops this recording at its wall-clock deadline, regardless of browser tool activity.
+    fn arm_recording_deadline(&self, started: Instant) {
+        let safari = self.clone();
+        let deadline = tokio::spawn(async move {
+            tokio::time::sleep(RECORDING_MAX_DURATION).await;
+            safari.record_stop_at_limit(started, "duration limit reached");
+        });
+        locked(&self.state).recording_deadline = Some(deadline);
+    }
+
+    fn record_stop_at_limit(&self, started: Instant, reason: &'static str) {
+        {
+            let mut state = locked(&self.state);
+            if !state
+                .recording
+                .as_ref()
+                .is_some_and(|recording| recording.started == started)
+            {
+                return;
+            }
+            state.recording_deadline.take();
+            let Some(recording) = state.recording.take() else {
+                return;
+            };
+            state.recording_result = Some(recording.finish(Some(reason)));
+        }
+        self.sync_frames();
     }
 
     /// Runs one of the browser tools.
@@ -589,16 +650,23 @@ impl Safari {
                 if locked(&self.state).recording.is_some() {
                     return Err("Already recording; call browser_record_stop first.".to_owned());
                 }
-                let recording = Recording::start(&self.data_dir, args.get("name")).await?;
+                let recording =
+                    Recording::start(&self.data_dir, args.get("name"), FRAME_SECONDS).await?;
                 let folder = recording.folder.to_string_lossy().into_owned();
-                locked(&self.state).recording = Some(recording);
+                let started = recording.started;
+                {
+                    let mut state = locked(&self.state);
+                    state.recording_result = None;
+                    state.recording = Some(recording);
+                }
+                self.arm_recording_deadline(started);
                 self.sync_frames();
                 Ok(json!({
                     "recording": folder,
-                    "note": format!("Safari records a screenshot every {FRAME_MS} ms; browser_record_stop writes frames.txt for ffmpeg (ffmpeg -f concat -i frames.txt out.mp4)."),
+                    "note": format!("Safari streams a quota-bounded screenshot every {FRAME_MS} ms and frames.txt for ffmpeg; browser_record_stop returns the recording summary (ffmpeg -f concat -i frames.txt out.mp4)."),
                 }))
             }
-            "browser_record_stop" => self.record_stop().await,
+            "browser_record_stop" => self.record_stop(),
             _ => Err(format!("Unknown browser tool: {tool}")),
         }
     }
