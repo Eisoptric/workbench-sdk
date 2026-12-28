@@ -297,7 +297,8 @@ fn assert_launchable(
     };
     let is_path = |value: &str| value.contains(['/', '\\', ':']);
     for value in [bundle_id, app_path, app_name] {
-        if value.starts_with('-') {
+        // A quote would end the quoted path early, and Windows would start what comes before it.
+        if value.starts_with('-') || (on_windows && value.contains('"')) {
             return Err(refuse(value));
         }
     }
@@ -312,9 +313,7 @@ fn assert_launchable(
     // A Windows name may omit `.exe` (for example, "notepad"), but any other
     // extension names a shell-associated object rather than an executable.
     if is_path(app_name)
-        || (on_windows
-            && app_name.contains('.')
-            && !app_name.to_lowercase().ends_with(".exe"))
+        || (on_windows && app_name.contains('.') && !app_name.to_lowercase().ends_with(".exe"))
     {
         return Err(refuse(app_name));
     }
@@ -1210,6 +1209,8 @@ mod tests {
             ("", "", "payload.BAT", true),
             ("", "", "payload.url", true),
             ("", "", "payload.lnk", true),
+            ("", "", "payload.cmd\" app.exe", true),
+            ("", "C:\\Tools\\run.bat\" app.exe", "", true),
             ("C:\\Tools\\run.ps1", "", "", true),
         ] {
             let refused = assert_launchable(bundle, path, name, on_windows).unwrap_err();

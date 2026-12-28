@@ -103,17 +103,18 @@ fn table<T>(answers: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     answers.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a variable is one of those, in any spelling: Windows ignores the case of names.
 fn is_windows_launch_variable(name: &str) -> bool {
     WINDOWS_LAUNCH_VARIABLES
         .iter()
         .any(|allowed| name.eq_ignore_ascii_case(allowed))
 }
 
+/// Leaves a command only the variables an ordinary program needs.
 fn sanitize_launch_environment(command: &mut Command) {
     command.env_clear();
     command.envs(
-        std::env::vars_os()
-            .filter(|(key, _)| is_windows_launch_variable(&key.to_string_lossy())),
+        std::env::vars_os().filter(|(key, _)| is_windows_launch_variable(&key.to_string_lossy())),
     );
 }
 
