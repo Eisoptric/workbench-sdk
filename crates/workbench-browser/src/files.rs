@@ -1,6 +1,6 @@
 //! Where the browser's screenshots and recordings go.
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use crate::{js, now_millis};
@@ -30,7 +30,8 @@ pub(crate) fn recording_name(raw: Option<&Value>) -> String {
     }
 }
 
-/// A random, exclusively created recording directory held open for the recording's lifetime.
+/// A new folder for a recording, held open for as long as it runs. It has the plain name when nothing has that name yet;
+/// whatever is there already, a link included, is left alone, and the name gets a random ending.
 pub(crate) fn recording_dir(
     data_dir: &Path,
     raw: Option<&Value>,
@@ -39,18 +40,18 @@ pub(crate) fn recording_dir(
     let recordings = workspace
         .open_or_create_dir(OsStr::new("recordings"))
         .map_err(|error| error.to_string())?;
-    let prefix = recording_name(raw);
+    let plain = recording_name(raw);
+    let mut name = plain.clone();
     for _ in 0..16 {
-        let name = format!(
-            "{prefix}-{}",
-            random_suffix().map_err(|error| error.to_string())?
-        );
         match recordings.create_dir(OsStr::new(&name)) {
             Ok(directory) => {
                 let path = data_dir.join("workspace").join("recordings").join(name);
                 return Ok((path, directory));
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let ending = random_suffix().map_err(|error| error.to_string())?;
+                name = format!("{plain}-{ending}");
+            }
             Err(error) => return Err(error.to_string()),
         }
     }
@@ -192,9 +193,8 @@ impl ConfinedDir {
         self.open_dir(name)
     }
 
-    pub(crate) fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-
+    /// A new file in the folder; a name that is taken, by a link too, is refused.
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<std::fs::File> {
         let flags = rustix::fs::OFlags::WRONLY
             | rustix::fs::OFlags::CREATE
             | rustix::fs::OFlags::EXCL
@@ -207,7 +207,20 @@ impl ConfinedDir {
             rustix::fs::Mode::from_bits_truncate(0o600),
         )
         .map_err(io::Error::from)?;
-        std::fs::File::from(file).write_all(bytes)
+        Ok(std::fs::File::from(file))
+    }
+
+    /// Removes a file from the folder.
+    pub(crate) fn remove(&self, name: &OsStr) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.file, name, rustix::fs::AtFlags::empty())
+            .map_err(io::Error::from)
+    }
+
+    /// Whether the disk the folder is on has `required` bytes free.
+    pub(crate) fn has_free_space(&self, required: u64) -> bool {
+        required == 0
+            || rustix::fs::fstatvfs(&self.file)
+                .is_ok_and(|disk| disk.f_bavail.saturating_mul(disk.f_frsize) >= required)
     }
 
     fn write_replacing(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
@@ -218,11 +231,7 @@ impl ConfinedDir {
                     let result = rustix::fs::renameat(&self.file, &temporary, &self.file, name)
                         .map_err(io::Error::from);
                     if result.is_err() {
-                        let _ = rustix::fs::unlinkat(
-                            &self.file,
-                            &temporary,
-                            rustix::fs::AtFlags::empty(),
-                        );
+                        let _ = self.remove(&temporary);
                     }
                     return result;
                 }
@@ -275,17 +284,37 @@ impl ConfinedDir {
         self.open_dir(name)
     }
 
-    pub(crate) fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
-        use std::io::Write;
+    /// A new file in the folder; a name that is taken, by a link too, is refused.
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
 
-        let mut file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .share_mode(WINDOWS_SHARE_READ_WRITE)
             .custom_flags(WINDOWS_OPEN_REPARSE_POINT)
-            .open(self.path.join(name))?;
-        file.write_all(bytes)
+            .open(self.path.join(name))
+    }
+
+    /// Removes a file from the folder.
+    pub(crate) fn remove(&self, name: &OsStr) -> io::Result<()> {
+        std::fs::remove_file(self.path.join(name))
+    }
+
+    /// Whether the disk the folder is on has `required` bytes free.
+    pub(crate) fn has_free_space(&self, required: u64) -> bool {
+        if required == 0 {
+            return true;
+        }
+        // The folder's path is resolved, and so spelled `\\?\C:\…`, where a disk is listed as `C:\`.
+        let text = self.path.to_string_lossy();
+        let folder = Path::new(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        sysinfo::Disks::new_with_refreshed_list()
+            .list()
+            .iter()
+            .filter(|disk| folder.starts_with(disk.mount_point()))
+            .max_by_key(|disk| disk.mount_point().components().count())
+            .is_some_and(|disk| disk.available_space() >= required)
     }
 
     fn write_replacing(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
@@ -298,13 +327,13 @@ impl ConfinedDir {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => {
-                            let _ = std::fs::remove_file(self.path.join(&temporary));
+                            let _ = self.remove(&temporary);
                             return Err(error);
                         }
                     }
                     let result = std::fs::rename(self.path.join(&temporary), target);
                     if result.is_err() {
-                        let _ = std::fs::remove_file(self.path.join(&temporary));
+                        let _ = self.remove(&temporary);
                     }
                     return result;
                 }
@@ -316,6 +345,19 @@ impl ConfinedDir {
             io::ErrorKind::AlreadyExists,
             "could not create a screenshot staging file",
         ))
+    }
+}
+
+impl ConfinedDir {
+    /// Writes a new file; when that fails partway, what was written is removed, so the name is free for another try.
+    pub(crate) fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        let mut file = self.create_new(name)?;
+        let written = file.write_all(bytes);
+        drop(file);
+        if written.is_err() {
+            let _ = self.remove(name);
+        }
+        written
     }
 }
 

@@ -1782,6 +1782,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tokio-tungstenite",

@@ -16,6 +16,9 @@ mod safari;
 
 pub use pace::Pace;
 
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,6 +94,14 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 const FRAME_BUFFER: usize = 8;
 /// How long a program gets to end by itself when asked to.
 const GRACE: Duration = Duration::from_secs(2);
+/// A recording ends independently of browser activity after this long.
+pub(crate) const RECORDING_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
+/// Ten frames per second for the full recording duration.
+const RECORDING_MAX_FRAMES: u64 = 18_000;
+/// Encoded frames and their ffmpeg manifest may occupy at most 512 MiB.
+const RECORDING_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Recording stops before consuming the last GiB on its filesystem.
+const RECORDING_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Which browser the agent uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,95 +147,133 @@ impl Default for Page {
     }
 }
 
-/// A recording in progress: frames in a folder, listed for ffmpeg when it stops.
+/// Where a recording stops by itself.
+#[derive(Clone, Copy)]
+struct RecordingLimits {
+    duration: Duration,
+    frames: u64,
+    bytes: u64,
+    minimum_free_bytes: u64,
+}
+
+const RECORDING_LIMITS: RecordingLimits = RecordingLimits {
+    duration: RECORDING_MAX_DURATION,
+    frames: RECORDING_MAX_FRAMES,
+    bytes: RECORDING_MAX_BYTES,
+    minimum_free_bytes: RECORDING_MIN_FREE_BYTES,
+};
+
+/// A recording in progress, with its bounded ffmpeg manifest streamed to disk.
 pub(crate) struct Recording {
     pub folder: PathBuf,
     directory: files::ConfinedDir,
     pub frames: u64,
     pub started: Instant,
-    pub lines: Vec<String>,
+    bytes: u64,
+    frame_duration: &'static str,
+    limits: RecordingLimits,
+    manifest: File,
+    /// How much of the manifest is whole entries.
+    listed: u64,
 }
 
 impl Recording {
-    /// Starts a recording in a new folder prefixed by `name`.
-    pub async fn start(data_dir: &Path, name: Option<&Value>) -> Result<Self, String> {
+    /// Starts a recording in a new folder named after `name`, each frame shown for `frame_duration` seconds.
+    pub async fn start(
+        data_dir: &Path,
+        name: Option<&Value>,
+        frame_duration: &'static str,
+    ) -> Result<Self, String> {
+        Self::start_with_limits(data_dir, name, frame_duration, RECORDING_LIMITS).await
+    }
+
+    /// The same with other limits, for the tests.
+    async fn start_with_limits(
+        data_dir: &Path,
+        name: Option<&Value>,
+        frame_duration: &'static str,
+        limits: RecordingLimits,
+    ) -> Result<Self, String> {
         let (folder, directory) = files::recording_dir(data_dir, name)?;
+        if !directory.has_free_space(limits.minimum_free_bytes) {
+            return Err("Not enough free disk space to start a recording.".to_owned());
+        }
+        let manifest = directory
+            .create_new(OsStr::new("frames.txt"))
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             folder,
             directory,
             frames: 0,
             started: Instant::now(),
-            lines: Vec::new(),
+            bytes: 0,
+            frame_duration,
+            limits,
+            manifest,
+            listed: 0,
         })
     }
 
-    /// Saves the next frame; a frame that cannot be saved is left out.
-    pub fn add(&mut self, extension: &str, bytes: &[u8]) {
-        let name = format!("frame-{:05}.{extension}", self.frames + 1);
-        if self
-            .directory
-            .write_new(std::ffi::OsStr::new(&name), bytes)
-            .is_ok()
-        {
-            self.frames += 1;
-            self.lines.push(format!("file '{name}'"));
+    /// Saves the next frame, returning why the recording must stop when a quota is reached.
+    pub fn add(&mut self, extension: &str, bytes: &[u8]) -> Option<&'static str> {
+        if self.started.elapsed() >= self.limits.duration {
+            return Some("duration limit reached");
         }
+        if self.frames >= self.limits.frames {
+            return Some("frame limit reached");
+        }
+        let name = format!("frame-{:05}.{extension}", self.frames + 1);
+        let line = format!("file '{name}'\nduration {}\n", self.frame_duration);
+        let Some(added_bytes) = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|size| u64::try_from(line.len()).ok()?.checked_add(size))
+        else {
+            return Some("byte limit reached");
+        };
+        if self
+            .bytes
+            .checked_add(added_bytes)
+            .is_none_or(|total| total > self.limits.bytes)
+        {
+            return Some("byte limit reached");
+        }
+        let Some(required_space) = self.limits.minimum_free_bytes.checked_add(added_bytes) else {
+            return Some("minimum free-space limit reached");
+        };
+        if !self.directory.has_free_space(required_space) {
+            return Some("minimum free-space limit reached");
+        }
+        let name = OsStr::new(&name);
+        if self.directory.write_new(name, bytes).is_err() {
+            // One frame that could not be saved is left out; the next may be.
+            return None;
+        }
+        if self.manifest.write_all(line.as_bytes()).is_err() {
+            // The list keeps only whole entries, so that what was recorded can still be played.
+            let _ = self.manifest.set_len(self.listed);
+            let _ = self.directory.remove(name);
+            return Some("recording manifest could not be written");
+        }
+        self.listed += line.len() as u64;
+        self.frames += 1;
+        self.bytes += added_bytes;
+        None
     }
 
-    /// Writes the list for ffmpeg, each frame shown for `duration` seconds, and says what was recorded.
-    pub async fn finish(self, duration: &str) -> Result<Value, String> {
-        let list: Vec<String> = self
-            .lines
-            .iter()
-            .map(|line| format!("{line}\nduration {duration}"))
-            .collect();
-        self.directory
-            .write_new(
-                std::ffi::OsStr::new("frames.txt"),
-                format!("{}\n", list.join("\n")).as_bytes(),
-            )
-            .map_err(|error| error.to_string())?;
+    /// Flushes the streamed ffmpeg list and says what was recorded and whether a quota stopped it.
+    pub fn finish(mut self, stopped: Option<&str>) -> Result<Value, String> {
+        self.manifest.flush().map_err(|error| error.to_string())?;
         let tenths = (self.started.elapsed().as_millis() as f64 / 100.0).round();
-        Ok(json!({
+        let mut result = json!({
             "recording": self.folder.to_string_lossy(),
             "frames": self.frames,
+            "bytes": self.bytes,
             "seconds": tenths / 10.0,
-        }))
-    }
-}
-
-#[cfg(all(test, unix))]
-mod artifact_tests {
-    use std::os::unix::fs::symlink;
-
-    use super::Recording;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn recording_links_never_receive_artifact_bytes() {
-        let data = tempfile::tempdir().unwrap();
-        let recordings = data.path().join("workspace/recordings");
-        let outside = data.path().join("outside");
-        std::fs::create_dir_all(&recordings).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        symlink(&outside, recordings.join("named")).unwrap();
-
-        let name = json!("named");
-        let mut recording = Recording::start(data.path(), Some(&name)).await.unwrap();
-        assert_ne!(recording.folder, recordings.join("named"));
-
-        let victim = data.path().join("victim.txt");
-        std::fs::write(&victim, b"unchanged").unwrap();
-        symlink(&victim, recording.folder.join("frame-00001.jpg")).unwrap();
-        recording.add("jpg", b"frame");
-        assert_eq!(recording.frames, 0);
-        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
-
-        symlink(&victim, recording.folder.join("frames.txt")).unwrap();
-        assert!(recording.finish("0.1").await.is_err());
-        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
-        assert!(!outside.join("frame-00001.jpg").exists());
-        assert!(!outside.join("frames.txt").exists());
+        });
+        if let Some(stopped) = stopped {
+            result["stopped"] = json!(stopped);
+        }
+        Ok(result)
     }
 }
 
@@ -480,5 +529,128 @@ pub(crate) fn plain_number(value: f64) -> Value {
         json!(value as i64)
     } else {
         json!(value)
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    fn limits() -> RecordingLimits {
+        RecordingLimits {
+            duration: Duration::from_secs(60),
+            frames: 2,
+            bytes: 1024,
+            minimum_free_bytes: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_streams_a_frame_and_stops_at_the_frame_limit() {
+        let data = tempfile::tempdir().unwrap();
+        let name = json!("bounded");
+        let mut limits = limits();
+        limits.frames = 1;
+        let mut recording = Recording::start_with_limits(data.path(), Some(&name), "0.1", limits)
+            .await
+            .unwrap();
+
+        assert_eq!(recording.add("jpg", &[1, 2, 3]), None);
+        assert_eq!(recording.add("jpg", &[4]), Some("frame limit reached"));
+        let result = recording.finish(Some("frame limit reached")).unwrap();
+        let manifest =
+            std::fs::read_to_string(data.path().join("workspace/recordings/bounded/frames.txt"))
+                .unwrap();
+
+        assert_eq!(result["frames"], 1);
+        assert_eq!(result["stopped"], "frame limit reached");
+        assert_eq!(manifest, "file 'frame-00001.jpg'\nduration 0.1\n");
+    }
+
+    #[tokio::test]
+    async fn recording_rejects_frames_over_the_byte_limit() {
+        let data = tempfile::tempdir().unwrap();
+        let mut limits = limits();
+        limits.bytes = 1;
+        let mut recording = Recording::start_with_limits(data.path(), None, "0.1", limits)
+            .await
+            .unwrap();
+
+        assert_eq!(recording.add("jpg", &[1, 2]), Some("byte limit reached"));
+        assert_eq!(recording.frames, 0);
+    }
+
+    #[tokio::test]
+    async fn recording_rejects_frames_after_the_duration_limit() {
+        let data = tempfile::tempdir().unwrap();
+        let mut limits = limits();
+        limits.duration = Duration::ZERO;
+        let mut recording = Recording::start_with_limits(data.path(), None, "0.1", limits)
+            .await
+            .unwrap();
+
+        assert_eq!(recording.add("jpg", &[1]), Some("duration limit reached"));
+        assert_eq!(recording.frames, 0);
+    }
+
+    #[tokio::test]
+    async fn recording_requires_the_free_space_reserve() {
+        let data = tempfile::tempdir().unwrap();
+        let mut limits = limits();
+        limits.minimum_free_bytes = u64::MAX;
+
+        let result = Recording::start_with_limits(data.path(), None, "0.1", limits).await;
+
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recording_links_never_receive_artifact_bytes() {
+        use std::os::unix::fs::symlink;
+
+        let data = tempfile::tempdir().unwrap();
+        let recordings = data.path().join("workspace/recordings");
+        let outside = data.path().join("outside");
+        std::fs::create_dir_all(&recordings).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&outside, recordings.join("named")).unwrap();
+
+        let name = json!("named");
+        let mut recording = Recording::start_with_limits(data.path(), Some(&name), "0.1", limits())
+            .await
+            .unwrap();
+        assert_ne!(recording.folder, recordings.join("named"));
+
+        let victim = data.path().join("victim.txt");
+        std::fs::write(&victim, b"unchanged").unwrap();
+        symlink(&victim, recording.folder.join("frame-00001.jpg")).unwrap();
+        recording.add("jpg", b"frame");
+        assert_eq!(recording.frames, 0);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
+
+        // The list was opened when the recording started, so a link put in its place gets nothing.
+        std::fs::remove_file(recording.folder.join("frames.txt")).unwrap();
+        symlink(&victim, recording.folder.join("frames.txt")).unwrap();
+        std::fs::remove_file(recording.folder.join("frame-00001.jpg")).unwrap();
+        assert_eq!(recording.add("jpg", b"frame"), None);
+        assert_eq!(recording.frames, 1);
+        recording.finish(None).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
+        assert!(!outside.join("frame-00001.jpg").exists());
+        assert!(!outside.join("frames.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_recording_keeps_its_name_and_another_of_that_name_gets_a_new_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let name = json!("demo");
+        let start = || Recording::start_with_limits(data.path(), Some(&name), "0.1", limits());
+        let first = start().await.unwrap();
+        let second = start().await.unwrap();
+        let recordings = data.path().join("workspace/recordings");
+        assert_eq!(first.folder, recordings.join("demo"));
+        let other = second.folder.file_name().unwrap().to_string_lossy();
+        assert!(other.starts_with("demo-"), "{other}");
     }
 }

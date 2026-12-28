@@ -24,6 +24,9 @@ url = "2"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
+[target.'cfg(windows)'.dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
+
 [dev-dependencies]
 axum = "0.8"
 tempfile = "3"
