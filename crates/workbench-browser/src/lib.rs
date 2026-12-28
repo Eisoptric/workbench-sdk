@@ -138,23 +138,19 @@ impl Default for Page {
 /// A recording in progress: frames in a folder, listed for ffmpeg when it stops.
 pub(crate) struct Recording {
     pub folder: PathBuf,
+    directory: files::ConfinedDir,
     pub frames: u64,
     pub started: Instant,
     pub lines: Vec<String>,
 }
 
 impl Recording {
-    /// Starts a recording in the folder of `name`.
+    /// Starts a recording in a new folder prefixed by `name`.
     pub async fn start(data_dir: &Path, name: Option<&Value>) -> Result<Self, String> {
-        let folder = data_dir
-            .join("workspace")
-            .join("recordings")
-            .join(files::recording_name(name));
-        tokio::fs::create_dir_all(&folder)
-            .await
-            .map_err(|error| error.to_string())?;
+        let (folder, directory) = files::recording_dir(data_dir, name)?;
         Ok(Self {
             folder,
+            directory,
             frames: 0,
             started: Instant::now(),
             lines: Vec::new(),
@@ -164,7 +160,11 @@ impl Recording {
     /// Saves the next frame; a frame that cannot be saved is left out.
     pub fn add(&mut self, extension: &str, bytes: &[u8]) {
         let name = format!("frame-{:05}.{extension}", self.frames + 1);
-        if std::fs::write(self.folder.join(&name), bytes).is_ok() {
+        if self
+            .directory
+            .write_new(std::ffi::OsStr::new(&name), bytes)
+            .is_ok()
+        {
             self.frames += 1;
             self.lines.push(format!("file '{name}'"));
         }
@@ -177,18 +177,55 @@ impl Recording {
             .iter()
             .map(|line| format!("{line}\nduration {duration}"))
             .collect();
-        tokio::fs::write(
-            self.folder.join("frames.txt"),
-            format!("{}\n", list.join("\n")),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        self.directory
+            .write_new(
+                std::ffi::OsStr::new("frames.txt"),
+                format!("{}\n", list.join("\n")).as_bytes(),
+            )
+            .map_err(|error| error.to_string())?;
         let tenths = (self.started.elapsed().as_millis() as f64 / 100.0).round();
         Ok(json!({
             "recording": self.folder.to_string_lossy(),
             "frames": self.frames,
             "seconds": tenths / 10.0,
         }))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod artifact_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::Recording;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn recording_links_never_receive_artifact_bytes() {
+        let data = tempfile::tempdir().unwrap();
+        let recordings = data.path().join("workspace/recordings");
+        let outside = data.path().join("outside");
+        std::fs::create_dir_all(&recordings).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&outside, recordings.join("named")).unwrap();
+
+        let name = json!("named");
+        let mut recording = Recording::start(data.path(), Some(&name))
+            .await
+            .unwrap();
+        assert_ne!(recording.folder, recordings.join("named"));
+
+        let victim = data.path().join("victim.txt");
+        std::fs::write(&victim, b"unchanged").unwrap();
+        symlink(&victim, recording.folder.join("frame-00001.jpg")).unwrap();
+        recording.add("jpg", b"frame");
+        assert_eq!(recording.frames, 0);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
+
+        symlink(&victim, recording.folder.join("frames.txt")).unwrap();
+        assert!(recording.finish("0.1").await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
+        assert!(!outside.join("frame-00001.jpg").exists());
+        assert!(!outside.join("frames.txt").exists());
     }
 }
 
