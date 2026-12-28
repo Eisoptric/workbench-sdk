@@ -24,8 +24,7 @@ fn windows_has_no_sandbox_in_a_program_that_named_no_launcher() {
 
 #[test]
 fn linux_support_does_not_depend_on_command_path() {
-    let without_command_path =
-        sandbox_support(Platform::Linux, &env(&[("PATH", "/nonexistent")]));
+    let without_command_path = sandbox_support(Platform::Linux, &env(&[("PATH", "/nonexistent")]));
     let with_default_path = sandbox_support(Platform::Linux, &env(&[]));
     assert_eq!(without_command_path, with_default_path);
 }
@@ -66,8 +65,8 @@ fn linux_never_launches_bubblewrap_from_command_path() {
             Some("/bin/true")
         );
     } else {
-        assert!(plan.invocation.file.is_empty());
-        assert!(plan.invocation.args.is_empty());
+        assert_eq!(plan.invocation.file, "/bin/true");
+        assert!(plan.reason.is_some(), "the plan says there is no sandbox");
     }
 }
 

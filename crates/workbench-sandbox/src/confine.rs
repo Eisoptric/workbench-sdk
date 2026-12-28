@@ -389,8 +389,8 @@ pub fn confine(
             container: None,
         });
     }
-    let program = bwrap_path()
-        .ok_or("bubblewrap (bwrap) is not installed in a trusted system location")?;
+    let program =
+        bwrap_path().ok_or("bubblewrap (bwrap) is not installed in a trusted system location")?;
     let mut args = bubblewrap_confinement(confinement, working);
     args.push("--".to_owned());
     args.push(invocation.file);
