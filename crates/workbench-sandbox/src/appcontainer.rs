@@ -23,8 +23,15 @@ use crate::shell::{Env, Invocation};
 
 /// The name of this sandbox, in results and records.
 pub const MECHANISM: &str = "AppContainer";
-/// The capability every sandbox the app makes holds: the caches and the programs' folders are opened to it.
+/// The capability every sandbox the app makes holds for machine-wide program folders and traversal.
 const TOOLS: &str = "workbenchSandboxTools";
+
+/// Tool and cache access split by identity: machine folders use the shared capability, while anything belonging to
+/// the person is opened only to the policy's container.
+pub(crate) struct ToolAccess {
+    pub(crate) shared: Shared,
+    pub(crate) private: Shared,
+}
 
 static LAUNCHER: OnceLock<PathBuf> = OnceLock::new();
 
@@ -59,15 +66,15 @@ pub fn setup_policy(env: &Env, folders: &[String]) -> Policy {
             .chain(windows_caches(&home))
             .map(|folder| plain(&folder))
             .collect();
-    let mut shared = tools(env, &caches, true, &[]);
+    let mut access = tools(env, &caches, true, &[]);
     // Named for the folders above it: a file that is not there opens nothing itself.
-    shared.read.extend(
+    access.private.read.extend(
         folders
             .iter()
             .map(|folder| plain(&Path::new(folder).join(".workbench-sandbox-setup"))),
     );
     Policy {
-        shared: vec![shared],
+        shared: vec![access.shared, access.private],
         ..Policy::default()
     }
 }
@@ -120,11 +127,7 @@ pub fn probe_line(home: &str) -> String {
 fn probe(launcher: &Path, env: &Env) -> bool {
     let checks = probe_line(&plain(&home(env)));
     let policy = Policy {
-        shared: vec![Shared {
-            name: TOOLS.to_owned(),
-            write: Vec::new(),
-            read: Vec::new(),
-        }],
+        shared: vec![Shared::machine_wide(TOOLS)],
         ..Policy::default()
     };
     let shell = crate::shell::shell_invocation(&checks, "", crate::sandbox::Platform::Windows, env);
@@ -256,16 +259,29 @@ pub(crate) fn windows_caches(home: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
-/// What every sandbox the app makes shares: the folders on `PATH` to read, so the programs a command names can be found and
-/// run, and the caches. Windows's own folders are left out, being open to containers already, and so is a folder that
-/// holds something hidden or the home folder itself, which would open far more than a program.
-pub(crate) fn tools(env: &Env, caches: &[String], writes: bool, hidden: &[String]) -> Shared {
+/// What every sandbox the app makes can use: folders below Windows's Program Files roots use the machine-wide
+/// capability, while every other folder on `PATH` and all caches use only the policy's container. Windows's own
+/// folders are left out, being open to containers already, and so is a folder that holds something hidden or the home
+/// folder itself, which would open far more than a program.
+pub(crate) fn tools(
+    env: &Env,
+    caches: &[String],
+    writes: bool,
+    hidden: &[String],
+) -> ToolAccess {
     let home = plain(&home(env));
     let system = variable(env, "SystemRoot").map_or_else(
         || "C:\\Windows".to_owned(),
         |root| root.to_string_lossy().into_owned(),
     );
-    let mut read: Vec<String> = Vec::new();
+    let machine_roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(|name| variable(env, name))
+        .map(PathBuf::from)
+        .map(|path| plain(&path))
+        .collect();
+    let mut shared_read: Vec<String> = Vec::new();
+    let mut private_read: Vec<String> = Vec::new();
     for folder in variable(env, "PATH")
         .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
         .unwrap_or_default()
@@ -275,21 +291,35 @@ pub(crate) fn tools(env: &Env, caches: &[String], writes: bool, hidden: &[String
         }
         let folder = plain(&folder);
         let too_wide = within(&home, &folder) || hidden.iter().any(|path| within(path, &folder));
-        if !too_wide && !within(&folder, &system) && !read.contains(&folder) {
-            read.push(folder);
+        if too_wide || within(&folder, &system) {
+            continue;
+        }
+        let destination = if machine_roots.iter().any(|root| within(&folder, root)) {
+            &mut shared_read
+        } else {
+            &mut private_read
+        };
+        if !destination.contains(&folder) {
+            destination.push(folder);
         }
     }
-    let mut shared = Shared {
-        name: TOOLS.to_owned(),
-        write: Vec::new(),
-        read,
-    };
+    let mut private_write = Vec::new();
     if writes {
-        shared.write = caches.to_vec();
+        private_write = caches.to_vec();
     } else {
-        shared.read.extend(caches.iter().cloned());
+        private_read.extend(caches.iter().cloned());
     }
-    shared
+    ToolAccess {
+        shared: Shared {
+            read: shared_read,
+            ..Shared::machine_wide(TOOLS)
+        },
+        private: Shared {
+            name: TOOLS.to_owned(),
+            write: private_write,
+            read: private_read,
+        },
+    }
 }
 
 /// The hidden paths that lie inside something the policy opens: closed again.
@@ -364,12 +394,13 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_folders_leave_out_what_would_open_too_much() {
+    fn tool_access_keeps_personal_folders_out_of_the_shared_capability() {
         let separator = if cfg!(windows) { ";" } else { ":" };
         let root = if cfg!(windows) { "C:\\" } else { "/" };
         let at = |rest: &str| format!("{root}{rest}");
         let path = [
             at("tools/bin"),
+            at("other/bin"),
             at("home/me"),
             at("home/me/.ssh/bin"),
             at("windows/system32"),
@@ -380,21 +411,31 @@ mod tests {
             ("Path", &path),
             ("USERPROFILE", &at("home/me")),
             ("SystemRoot", &at("windows")),
+            ("ProgramFiles", &at("tools")),
         ]);
         let hidden = vec![plain(Path::new(&at("home/me/.ssh")))];
         let caches = vec![plain(Path::new(&at("home/me/.npm")))];
-        let shared = tools(&variables, &caches, true, &hidden);
+        let access = tools(&variables, &caches, true, &hidden);
         assert_eq!(
-            shared.read,
+            access.shared.read,
+            vec![plain(Path::new(&at("tools/bin")))]
+        );
+        assert_eq!(
+            access.private.read,
             vec![
-                plain(Path::new(&at("tools/bin"))),
+                plain(Path::new(&at("other/bin"))),
                 plain(Path::new(&at("home/me/.ssh/bin")))
             ]
         );
-        assert_eq!(shared.write, caches);
+        assert_eq!(access.private.write, caches);
+        assert_eq!(access.private.name, TOOLS);
+        assert!(!access.private.is_machine_wide());
+        assert!(access.shared.is_machine_wide());
+        assert!(access.shared.write.is_empty());
         let reading = tools(&variables, &caches, false, &hidden);
-        assert!(reading.write.is_empty());
-        assert!(reading.read.contains(&caches[0]));
+        assert!(reading.private.write.is_empty());
+        assert!(reading.private.read.contains(&caches[0]));
+        assert!(!reading.shared.read.contains(&caches[0]));
     }
 
     #[test]
