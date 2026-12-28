@@ -68,10 +68,7 @@ impl Cdp {
         let (outgoing, mut to_send) = mpsc::unbounded_channel::<String>();
         let (incoming, mut received_messages) = mpsc::unbounded_channel::<String>();
         match transport {
-            CdpTransport::Pipe {
-                mut writer,
-                reader,
-            } => {
+            CdpTransport::Pipe { mut writer, reader } => {
                 tokio::spawn(async move {
                     while let Some(mut message) = to_send.recv().await {
                         message.push('\0');

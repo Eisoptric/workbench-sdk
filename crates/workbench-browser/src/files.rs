@@ -41,7 +41,10 @@ pub(crate) fn recording_dir(
         .map_err(|error| error.to_string())?;
     let prefix = recording_name(raw);
     for _ in 0..16 {
-        let name = format!("{prefix}-{}", random_suffix().map_err(|error| error.to_string())?);
+        let name = format!(
+            "{prefix}-{}",
+            random_suffix().map_err(|error| error.to_string())?
+        );
         match recordings.create_dir(OsStr::new(&name)) {
             Ok(directory) => {
                 let path = data_dir.join("workspace").join("recordings").join(name);

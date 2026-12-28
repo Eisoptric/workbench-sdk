@@ -383,12 +383,10 @@ impl Chrome {
         let prepared = async {
             let (cdp, events) = Cdp::connect(transport).await?;
             let cdp = Arc::new(cdp);
-            let targets = tokio::time::timeout(
-                START_WAIT,
-                cdp.send("Target.getTargets", json!({}), None),
-            )
-            .await
-            .map_err(|_| "The browser did not answer in time".to_owned())??;
+            let targets =
+                tokio::time::timeout(START_WAIT, cdp.send("Target.getTargets", json!({}), None))
+                    .await
+                    .map_err(|_| "The browser did not answer in time".to_owned())??;
             let page = targets["targetInfos"]
                 .as_array()
                 .and_then(|targets| targets.iter().find(|target| target["type"] == "page"))
@@ -1073,11 +1071,10 @@ mod tests {
         );
         assert_eq!(args[3], OsStr::new("/Applications/Browser With Space"));
         assert!(args.contains(&OsStr::new("--remote-debugging-pipe")));
-        assert!(args.contains(&OsStr::new(
-            "--user-data-dir=/tmp/Profile With Space"
-        )));
+        assert!(args.contains(&OsStr::new("--user-data-dir=/tmp/Profile With Space")));
         assert!(
-            !args.iter()
+            !args
+                .iter()
                 .any(|arg| arg.to_string_lossy().starts_with("--remote-debugging-port"))
         );
         assert!(args.contains(&OsStr::new("--headless=new")));

@@ -209,9 +209,7 @@ mod artifact_tests {
         symlink(&outside, recordings.join("named")).unwrap();
 
         let name = json!("named");
-        let mut recording = Recording::start(data.path(), Some(&name))
-            .await
-            .unwrap();
+        let mut recording = Recording::start(data.path(), Some(&name)).await.unwrap();
         assert_ne!(recording.folder, recordings.join("named"));
 
         let victim = data.path().join("victim.txt");
