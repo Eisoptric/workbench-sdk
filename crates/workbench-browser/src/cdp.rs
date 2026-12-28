@@ -1,13 +1,18 @@
-//! One Chrome DevTools Protocol connection: numbered requests over a websocket, with session routing and events.
+//! One Chrome DevTools Protocol connection: numbered requests over a parent-owned pipe (or a Windows websocket),
+//! with session routing and events.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+#[cfg(not(unix))]
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+#[cfg(not(unix))]
 use tokio_tungstenite::tungstenite::Message;
+#[cfg(not(unix))]
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// How long a command may take; a page that never settles must not hold the agent for good.
@@ -16,6 +21,30 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const LARGEST_MESSAGE: usize = 512 * 1024 * 1024;
 
 type Waiter = oneshot::Sender<Result<Value, String>>;
+type PipeReader = Box<dyn AsyncRead + Send + Unpin>;
+type PipeWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// The private transport Chrome was launched with.
+pub(crate) enum CdpTransport {
+    Pipe {
+        reader: PipeReader,
+        writer: PipeWriter,
+    },
+    #[cfg(not(unix))]
+    WebSocket(String),
+}
+
+impl CdpTransport {
+    pub(crate) fn pipe(
+        reader: impl AsyncRead + Send + Unpin + 'static,
+        writer: impl AsyncWrite + Send + Unpin + 'static,
+    ) -> Self {
+        Self::Pipe {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+        }
+    }
+}
 
 /// Something the browser reported on its own.
 pub(crate) struct CdpEvent {
@@ -28,36 +57,86 @@ pub(crate) struct CdpEvent {
 pub(crate) struct Cdp {
     next: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, Waiter>>>,
-    outgoing: mpsc::UnboundedSender<Message>,
+    outgoing: mpsc::UnboundedSender<String>,
 }
 
 impl Cdp {
     /// Connects, and gives the events to handle alongside the connection.
-    pub async fn connect(url: &str) -> Result<(Self, mpsc::UnboundedReceiver<CdpEvent>), String> {
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(LARGEST_MESSAGE))
-            .max_frame_size(Some(LARGEST_MESSAGE));
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
-            .await
-            .map_err(|_| "Could not connect to the browser".to_owned())?;
-        let (mut sink, mut stream) = socket.split();
-        let (outgoing, mut to_send) = mpsc::unbounded_channel::<Message>();
+    pub async fn connect(
+        transport: CdpTransport,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<CdpEvent>), String> {
+        let (outgoing, mut to_send) = mpsc::unbounded_channel::<String>();
+        let (incoming, mut received_messages) = mpsc::unbounded_channel::<String>();
+        match transport {
+            CdpTransport::Pipe {
+                mut writer,
+                reader,
+            } => {
+                tokio::spawn(async move {
+                    while let Some(mut message) = to_send.recv().await {
+                        message.push('\0');
+                        if writer.write_all(message.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(reader);
+                    loop {
+                        let mut message = Vec::new();
+                        let Ok(read) = reader.read_until(0, &mut message).await else {
+                            break;
+                        };
+                        if read == 0
+                            || message.len() > LARGEST_MESSAGE + 1
+                            || message.pop() != Some(0)
+                        {
+                            break;
+                        }
+                        let Ok(message) = String::from_utf8(message) else {
+                            continue;
+                        };
+                        if incoming.send(message).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            #[cfg(not(unix))]
+            CdpTransport::WebSocket(url) => {
+                let config = WebSocketConfig::default()
+                    .max_message_size(Some(LARGEST_MESSAGE))
+                    .max_frame_size(Some(LARGEST_MESSAGE));
+                let (socket, _) =
+                    tokio_tungstenite::connect_async_with_config(url, Some(config), false)
+                        .await
+                        .map_err(|_| "Could not connect to the browser".to_owned())?;
+                let (mut sink, mut stream) = socket.split();
+                tokio::spawn(async move {
+                    while let Some(message) = to_send.recv().await {
+                        if sink.send(Message::text(message)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some(Ok(message)) = stream.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        if incoming.send(text.to_string()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
         let (events, received) = mpsc::unbounded_channel();
         let pending: Arc<Mutex<HashMap<u64, Waiter>>> = Arc::default();
-        tokio::spawn(async move {
-            while let Some(message) = to_send.recv().await {
-                if sink.send(message).await.is_err() {
-                    break;
-                }
-            }
-        });
         let answers = Arc::clone(&pending);
         tokio::spawn(async move {
-            while let Some(Ok(message)) = stream.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
+            while let Some(text) = received_messages.recv().await {
+                let Ok(message) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
                 if let Some(id) = message.get("id").and_then(Value::as_u64) {
@@ -132,15 +211,56 @@ impl Cdp {
 }
 
 /// A command as the protocol has it.
-fn command(id: u64, method: &str, params: Value, session: Option<&str>) -> Message {
+fn command(id: u64, method: &str, params: Value, session: Option<&str>) -> String {
     let mut body = json!({ "id": id, "method": method, "params": params });
     if let Some(session) = session {
         body["sessionId"] = json!(session);
     }
-    Message::text(body.to_string())
+    body.to_string()
 }
 
 /// Locks the table of waiters; a panic elsewhere leaves it usable.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pipe_transport_frames_commands_answers_and_events() {
+        let (sdk, browser) = tokio::io::duplex(4096);
+        let (sdk_reader, sdk_writer) = tokio::io::split(sdk);
+        let (browser_reader, mut browser_writer) = tokio::io::split(browser);
+        let (cdp, mut events) = Cdp::connect(CdpTransport::pipe(sdk_reader, sdk_writer))
+            .await
+            .unwrap();
+        let browser = tokio::spawn(async move {
+            let mut reader = BufReader::new(browser_reader);
+            let mut request = Vec::new();
+            reader.read_until(0, &mut request).await.unwrap();
+            assert_eq!(request.pop(), Some(0));
+            let request: Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request["id"], 1);
+            assert_eq!(request["method"], "Target.getTargets");
+            assert_eq!(request["params"], json!({ "discover": true }));
+            browser_writer
+                .write_all(
+                    b"{\"id\":1,\"result\":{\"targetInfos\":[\"page\"]}}\0{\"method\":\"Page.loadEventFired\",\"params\":{},\"sessionId\":\"session-1\"}\0",
+                )
+                .await
+                .unwrap();
+        });
+        let answer = cdp
+            .send("Target.getTargets", json!({ "discover": true }), None)
+            .await
+            .unwrap();
+        assert_eq!(answer["targetInfos"], json!(["page"]));
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.method, "Page.loadEventFired");
+        assert_eq!(event.params, json!({}));
+        assert_eq!(event.session.as_deref(), Some("session-1"));
+        browser.await.unwrap();
+    }
 }
