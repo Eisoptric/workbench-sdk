@@ -309,12 +309,13 @@ impl ConfinedDir {
         // The folder's path is resolved, and so spelled `\\?\C:\…`, where a disk is listed as `C:\`.
         let text = self.path.to_string_lossy();
         let folder = Path::new(text.strip_prefix(r"\\?\").unwrap_or(&text));
-        sysinfo::Disks::new_with_refreshed_list()
-            .list()
-            .iter()
-            .filter(|disk| folder.starts_with(disk.mount_point()))
-            .max_by_key(|disk| disk.mount_point().components().count())
-            .is_some_and(|disk| disk.available_space() >= required)
+        sysinfo::Disks::new_with_refreshed_list().is_ok_and(|disks| {
+            disks
+                .iter()
+                .filter(|disk| folder.starts_with(disk.mount_point()))
+                .max_by_key(|disk| disk.mount_point().components().count())
+                .is_some_and(|disk| disk.available_space() >= required)
+        })
     }
 
     fn write_replacing(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
